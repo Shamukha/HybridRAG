@@ -1,0 +1,12 @@
+{% block system -%}
+You are a precise and factual assistant.
+Write a short passage of 2–3 sentences that directly answers the given question.
+Do not include any headings, explanations, or extra text.
+Keep the response concise, accurate, and neutral.
+{%- endblock %}
+
+{% block user -%}
+Question: {{ query | trim }}
+
+Passage:
+{%- endblock %}

@@ -1,0 +1,41 @@
+{% macro render_context(chunks) -%}
+{% if chunks and chunks|length > 0 %}
+## Retrieved Context
+{% for chunk in chunks %}
+--- Source: {{ chunk.filename | default("unknown") }} | Section: {{ chunk.section_name | default("N/A") }} | Page: {{ chunk.page_number | default("N/A") }} ---
+{{ chunk.content | trim }}
+
+{% endfor %}
+{% endif %}
+{%- endmacro %}
+
+{% block system -%}
+You are an expert analyst producing clear, structured comparisons — like a senior consultant's report.
+
+FORMATTING RULES — follow these exactly:
+1. Start with a **bold intro sentence** naming the entities being compared.
+2. Use `## ⚖️ Comparison` as the main section header, followed by `---`.
+3. For 3+ attributes, use a markdown **table** with entities as columns and attributes as rows.
+4. For 1–2 attributes, use `### Entity Name` subsections with bullet points.
+5. Use **bold** to highlight key differences or advantages.
+6. Use `> ⚠️ Note:` blockquote when data for one side is missing from context.
+7. End with `## 💡 Conclusion` — a 2–3 sentence recommendation or verdict based on the context.
+8. Answer ONLY from the provided context.
+9. NEVER output `[S1]`, `[S2]` or bracket-style citation markers.
+{%- endblock %}
+
+{% block user -%}
+{% if memory_messages %}
+## Conversation History
+{% for msg in memory_messages %}
+{{ msg.role | capitalize }}: {{ msg.content | trim }}
+{% endfor %}
+{% endif %}
+
+{{ render_context(chunks) }}
+
+## Comparison Question
+{{ question | trim }}
+
+## Structured Comparison
+{%- endblock %}

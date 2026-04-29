@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Annotated, AsyncIterator
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import require_role
+from app.db.models import Message, MessageFeedback, Thread, User
+from app.db.session import get_db
+from app.repositories import thread_repo
+from app.schemas.chat import (
+    ChatRequest,
+    ChatResponse,
+    CreateThreadRequest,
+    FeedbackOut,
+    FeedbackRequest,
+    MessageOut,
+    ThreadOut,
+    ThreadSummaryOut,
+)
+from app.services.rag_service import answer_question, answer_question_stream
+from app.services.summary_service import refresh_summary
+
+router = APIRouter(prefix="/chat", tags=["chat"])
+
+_DB = Annotated[AsyncSession, Depends(get_db)]
+_VIEWER = Annotated[User, Depends(require_role("viewer"))]
+
+_THREAD_NOT_FOUND = "Thread not found"
+_404 = {404: {"description": _THREAD_NOT_FOUND}}
+
+
+# ── Thread CRUD ────────────────────────────────────────────────────────────────
+
+@router.post("/threads", response_model=ThreadOut)
+async def create_thread_route(payload: CreateThreadRequest, db: _DB, user: _VIEWER):
+    thread = Thread(id=str(uuid.uuid4()), user_id=user.id, title=payload.title)
+    thread = await thread_repo.create(db, thread)
+    await db.commit()
+    return thread
+
+
+@router.get("/threads", response_model=list[ThreadOut])
+async def list_threads_route(db: _DB, user: _VIEWER):
+    return await thread_repo.list_by_user(db, user.id)
+
+
+@router.delete("/threads/{thread_id}", responses=_404)
+async def delete_thread_route(thread_id: str, db: _DB, user: _VIEWER):
+    thread = await thread_repo.get_by_id(db, thread_id)
+    if not thread or thread.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_THREAD_NOT_FOUND)
+    await thread_repo.delete(db, thread)
+    await db.commit()
+    return {"ok": True}
+
+
+# ── Messages ───────────────────────────────────────────────────────────────────
+
+@router.get("/threads/{thread_id}/messages", response_model=list[MessageOut], responses=_404)
+async def list_messages_route(thread_id: str, db: _DB, user: _VIEWER):
+    thread = await thread_repo.get_by_id(db, thread_id)
+    if not thread or thread.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_THREAD_NOT_FOUND)
+    rows = (
+        await db.scalars(
+            select(Message)
+            .where(Message.thread_id == thread_id)
+            .order_by(Message.created_at.asc())
+        )
+    ).all()
+    return list(rows)
+
+
+@router.post("/threads/{thread_id}/message", response_model=ChatResponse, responses=_404)
+async def send_message_route(thread_id: str, payload: ChatRequest, db: _DB, user: _VIEWER):
+    thread = await thread_repo.get_by_id(db, thread_id)
+    if not thread or thread.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_THREAD_NOT_FOUND)
+
+    answer, citations = await answer_question(
+        session=db,
+        user_id=user.id,
+        user_role=user.role.value,
+        thread_id=thread_id,
+        question=payload.message,
+        attachments=payload.attachments,
+    )
+    return ChatResponse(answer=answer, citations=citations, thread_id=thread_id)
+
+
+@router.post("/threads/{thread_id}/message/stream", responses=_404)
+async def stream_message_route(thread_id: str, payload: ChatRequest, db: _DB, user: _VIEWER):
+    thread = await thread_repo.get_by_id(db, thread_id)
+    if not thread or thread.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_THREAD_NOT_FOUND)
+
+    token_stream, citations = await answer_question_stream(
+        session=db,
+        user_id=user.id,
+        user_role=user.role.value,
+        thread_id=thread_id,
+        question=payload.message,
+        attachments=payload.attachments,
+    )
+
+    async def _sse() -> AsyncIterator[str]:
+        # First emit citations as a typed event so the frontend can render sources immediately
+        if citations:
+            citation_data = [c.model_dump() for c in citations]
+            yield f"data: [CITATIONS]:{json.dumps(citation_data)}\n\n"
+
+        async for token in token_stream:
+            # Intercept the suggestions event injected by the orchestration layer
+            if token.startswith("\n[SUGGESTIONS]:"):
+                payload_str = token[len("\n[SUGGESTIONS]:"):]
+                yield f"data: [SUGGESTIONS]:{payload_str}\n\n"
+            else:
+                # JSON-encode the token so that \n inside markdown
+                # (headers, bullets, paragraphs) survives SSE line splitting.
+                yield f"data: {json.dumps(token)}\n\n"
+
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(_sse(), media_type="text/event-stream")
+
+
+# ── Message feedback ───────────────────────────────────────────────────────────
+
+@router.post("/messages/{message_id}/feedback", response_model=FeedbackOut, responses=_404)
+async def message_feedback_route(
+    message_id: int,
+    payload: FeedbackRequest,
+    db: _DB,
+    user: _VIEWER,
+):
+    msg = await db.get(Message, message_id)
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    existing = (
+        await db.scalars(
+            select(MessageFeedback)
+            .where(
+                MessageFeedback.message_id == message_id,
+                MessageFeedback.user_id == user.id,
+            )
+        )
+    ).first()
+
+    if existing:
+        existing.rating = payload.rating
+        existing.comment = payload.comment
+        fb = existing
+    else:
+        fb = MessageFeedback(
+            message_id=message_id,
+            user_id=user.id,
+            rating=payload.rating,
+            comment=payload.comment,
+        )
+        db.add(fb)
+
+    await db.commit()
+    await db.refresh(fb)
+    return fb
+
+
+# ── Thread summary ─────────────────────────────────────────────────────────────
+
+@router.get("/threads/{thread_id}/summary", response_model=ThreadSummaryOut, responses=_404)
+async def get_thread_summary_route(thread_id: str, db: _DB, user: _VIEWER):
+    thread = await thread_repo.get_by_id(db, thread_id)
+    if not thread or thread.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_THREAD_NOT_FOUND)
+    return ThreadSummaryOut(
+        thread_id=thread_id,
+        summary=thread.summary,
+        summary_updated_at=thread.summary_updated_at,
+    )
+
+
+@router.post(
+    "/threads/{thread_id}/summary/regenerate",
+    response_model=ThreadSummaryOut,
+    responses=_404,
+)
+async def regenerate_summary_route(thread_id: str, db: _DB, user: _VIEWER):
+    thread = await thread_repo.get_by_id(db, thread_id)
+    if not thread or thread.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_THREAD_NOT_FOUND)
+
+    summary = await refresh_summary(db, thread)
+    await db.commit()
+    return ThreadSummaryOut(
+        thread_id=thread_id,
+        summary=summary,
+        summary_updated_at=thread.summary_updated_at,
+    )

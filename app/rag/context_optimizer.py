@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import tiktoken
+
+from app.core.config import get_settings
+
+_enc = tiktoken.get_encoding("cl100k_base")
+
+
+def _token_count(text: str) -> int:
+    return len(_enc.encode(text))
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    union = len(a | b)
+    return inter / union if union else 0.0
+
+
+def _deduplicate(chunks: list[dict], sim_threshold: float = 0.85) -> list[dict]:
+    """Remove near-duplicate chunks based on token overlap (Jaccard)."""
+    seen: list[set[str]] = []
+    result: list[dict] = []
+
+    for chunk in chunks:
+        words = set(chunk["content"].lower().split())
+        if any(_jaccard(words, existing) >= sim_threshold for existing in seen):
+            continue
+        seen.append(words)
+        result.append(chunk)
+
+    return result
+
+
+def _mmr_select(chunks: list[dict], lambda_: float = 0.7) -> list[dict]:
+    """Re-order chunks via Maximal Marginal Relevance: balance relevance and diversity."""
+    if len(chunks) <= 2:
+        return chunks
+
+    pool = [{"chunk": c, "words": set(c["content"].lower().split())} for c in chunks]
+    selected: list[dict] = []
+
+    while pool:
+        if not selected:
+            selected.append(pool.pop(0))
+            continue
+
+        best_score = -float("inf")
+        best_idx = 0
+        for i, item in enumerate(pool):
+            relevance = item["chunk"].get("rerank_score", item["chunk"].get("fused_score", 0.0))
+            max_sim = max(_jaccard(item["words"], s["words"]) for s in selected)
+            score = lambda_ * relevance - (1 - lambda_) * max_sim
+            if score > best_score:
+                best_score = score
+                best_idx = i
+        selected.append(pool.pop(best_idx))
+
+    return [s["chunk"] for s in selected]
+
+
+def _extract_relevant_segment(content: str, query_words: set[str], window: int = 5) -> str:
+    """Extract the most query-relevant sentence window from a chunk."""
+    sentences = [s.strip() for s in content.replace("\n", " ").split(". ") if s.strip()]
+    if len(sentences) <= 3:
+        return content
+
+    best_idx = 0
+    best_score = -1
+    for i, sent in enumerate(sentences):
+        score = sum(1 for w in sent.lower().split() if w in query_words)
+        if score > best_score:
+            best_score = score
+            best_idx = i
+
+    start = max(0, best_idx - window)
+    end = min(len(sentences), best_idx + window + 1)
+    return ". ".join(sentences[start:end])
+
+
+def optimize_context(query: str, chunks: list[dict]) -> list[dict]:
+    settings = get_settings()
+    budget = settings.context_token_budget
+
+    deduped = _deduplicate(chunks)
+    diversified = _mmr_select(deduped)
+    query_words = set(query.lower().split())
+
+    optimized: list[dict] = []
+    used_tokens = _token_count(query)
+
+    for chunk in diversified:
+        segment = _extract_relevant_segment(chunk["content"], query_words)
+        tokens = _token_count(segment)
+
+        if used_tokens + tokens > budget:
+            remaining = budget - used_tokens
+            if remaining < 50:
+                break
+            words = segment.split()
+            segment = " ".join(words[: remaining * 3 // 4])
+            tokens = _token_count(segment)
+
+        optimized.append({**chunk, "content": segment})
+        used_tokens += tokens
+
+    return optimized
