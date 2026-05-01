@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import re
 import time
 from datetime import datetime, timezone
 from typing import AsyncIterator
@@ -7,38 +9,140 @@ from typing import AsyncIterator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Message, Thread, ThreadDocument
+from app.db.models import Document, Message, Thread, ThreadDocument
 from app.repositories import message_repo, thread_repo
 from app.schemas.chat import Citation
+from app.services.data_analytics_service import is_data_file
+from app.services.intent_service import Intent, classify
 from app.services.metrics_service import log_query
-from app.services.orchestration_service import run_rag_pipeline
+from app.services.orchestration_service import _URL_RE, _unwrap_redirect_url, run_analytics_pipeline, run_rag_pipeline
+from app.services.project_summary_service import maybe_refresh_project_summary
 from app.services.summary_service import maybe_refresh_summary
 
 
-_MIN_CITE_SCORE = 0.3
+_MIN_CITE_SCORE = 0.0
+_ATTACHMENT_READY_WAIT_SEC = 20.0
+_ATTACHMENT_READY_POLL_SEC = 1.0
+
+# Queries that ask for the full page content rather than a specific answer.
+_COMPREHENSIVE_RE = re.compile(
+    r"\b(tell me everything|explain (all|everything)|give me (all|everything)|"
+    r"full (summary|overview|explanation|analysis|details)|"
+    r"summarize (everything|all|the (whole|entire|full))|all information|"
+    r"complete (overview|guide|analysis)|everything about|cover all|"
+    r"detailed (explanation|analysis|breakdown|walkthrough))\b",
+    re.I,
+)
 
 
-def _build_citations(chunks: list[dict]) -> list[Citation]:
-    """Convert retrieval chunks to citation objects, filtering low-confidence and URL sources."""
-    seen_docs: set[int] = set()
-    result: list[Citation] = []
+def _build_citations(chunks: list[dict], query: str = "") -> list[Citation]:
+    """
+    Return citations only for genuinely relevant chunks.
+    - Skip chunks below the confidence threshold.
+    - Deduplicate per document — keep the highest-scoring chunk per doc.
+    - If the query names a specific file, only cite that file.
+    """
+    query_lower = query.lower()
+
+    best: dict[int, dict] = {}
     for c in chunks:
         score = float(c.get("rerank_score", c.get("fused_score", 0.0)))
         doc_id = c.get("document_id", 0)
-        filename = c.get("filename", "")
-        if not filename or filename.startswith("http") or score < _MIN_CITE_SCORE:
+        filename = c.get("filename") or c.get("source_url", "")
+        if not filename or score < _MIN_CITE_SCORE:
             continue
-        if doc_id in seen_docs:
-            continue
-        seen_docs.add(doc_id)
+        dedupe_key = doc_id if doc_id else hash(filename)
+        if dedupe_key not in best or score > float(
+            best[dedupe_key].get("rerank_score", best[dedupe_key].get("fused_score", 0.0))
+        ):
+            best[dedupe_key] = c
+
+    candidates = sorted(
+        best.values(),
+        key=lambda x: float(x.get("rerank_score", x.get("fused_score", 0.0))),
+        reverse=True,
+    )
+
+    # Restrict to explicitly named file if user referenced one
+    named = [
+        c for c in candidates
+        if c.get("filename", "").lower() in query_lower
+        or any(
+            part in query_lower
+            for part in c.get("filename", "").lower().replace("_", " ").split(".")[:1]
+        )
+    ]
+    if named:
+        candidates = named
+
+    result: list[Citation] = []
+    for c in candidates:
+        doc_id = c.get("document_id", 0)
+        score = float(c.get("rerank_score", c.get("fused_score", 0.0)))
         result.append(Citation(
             document_id=doc_id,
-            filename=filename,
+            filename=c.get("filename", ""),
             chunk_id=c.get("chunk_id", ""),
             snippet=c.get("content", "")[:220],
             score=score,
         ))
+
     return result
+
+
+async def _refresh_summaries(session: AsyncSession, thread: Thread) -> None:
+    try:
+        await maybe_refresh_summary(session, thread)
+        await session.commit()
+    except Exception:
+        pass
+    if thread.project_id:
+        try:
+            from app.db.models import Project
+            project = await session.get(Project, thread.project_id)
+            if project:
+                await maybe_refresh_project_summary(session, project)
+                await session.commit()
+        except Exception:
+            pass
+
+
+async def _load_thread_documents(session: AsyncSession, thread_id: str) -> list[Document]:
+    rows = await session.execute(
+        select(Document)
+        .join(ThreadDocument, ThreadDocument.document_id == Document.id)
+        .where(ThreadDocument.thread_id == thread_id)
+    )
+    return list(rows.scalars().all())
+
+
+async def _await_attached_documents_ready(
+    session: AsyncSession,
+    thread_id: str,
+    attachments: list[dict] | None,
+) -> list[Document]:
+    if not attachments:
+        return await _load_thread_documents(session, thread_id)
+
+    names = {str(a.get("name", "")).strip() for a in attachments if a.get("name")}
+    if not names:
+        return await _load_thread_documents(session, thread_id)
+
+    deadline = time.monotonic() + _ATTACHMENT_READY_WAIT_SEC
+    latest_docs: list[Document] = []
+    while True:
+        latest_docs = await _load_thread_documents(session, thread_id)
+        target_docs = [d for d in latest_docs if d.filename in names]
+        if not target_docs:
+            return latest_docs
+
+        statuses = {d.status for d in target_docs}
+        if statuses.issubset({"ready", "failed"}):
+            return latest_docs
+
+        if time.monotonic() >= deadline:
+            return latest_docs
+        await asyncio.sleep(_ATTACHMENT_READY_POLL_SEC)
 
 
 async def _persist_after_stream(
@@ -75,11 +179,70 @@ async def _persist_after_stream(
     )
     await session.commit()
     if thread:
-        try:
-            await maybe_refresh_summary(session, thread)
-            await session.commit()
-        except Exception:
-            pass
+        await _refresh_summaries(session, thread)
+
+
+def _active_retrieval_doc_ids(
+    attachments: list[dict] | None,
+    thread_docs: list[Document],
+    thread_doc_ids: list[int],
+) -> list[int] | None:
+    """Return doc IDs scoped to the files uploaded with this message, or all thread docs."""
+    if not attachments:
+        return thread_doc_ids or None
+    names = {str(a.get("name", "")).strip() for a in attachments if a.get("name")}
+    active = [d.id for d in thread_docs if d.filename in names]
+    return active if active else (thread_doc_ids or None)
+
+
+def _active_csv_docs(
+    thread_docs: list[Document],
+    retrieval_doc_ids: list[int] | None,
+) -> list[dict]:
+    """Return ready CSV/Excel docs restricted to the active retrieval scope."""
+    allowed = set(retrieval_doc_ids) if retrieval_doc_ids is not None else None
+    return [
+        {"storage_key": d.storage_key, "filename": d.filename, "document_id": d.id}
+        for d in thread_docs
+        if is_data_file(d.filename)
+        and d.status == "ready"
+        and (allowed is None or d.id in allowed)
+    ]
+
+
+async def _load_project_instructions(session: AsyncSession, thread: Thread | None) -> str | None:
+    if not thread or not thread.project_id:
+        return None
+    from app.db.models import Project as ProjectModel
+    project = await session.get(ProjectModel, thread.project_id)
+    return project.instructions if project and project.instructions else None
+
+
+async def _run_map_reduce(
+    thread_id: str,
+    question: str,
+    project_instructions: str | None,
+) -> tuple[AsyncIterator[str], list[dict]]:
+    """Map-reduce all cached URL chunks into a comprehensive answer stream."""
+    from app.rag.map_reduce import map_reduce_answer
+    from app.services.url_ingestion_service import get_all_url_chunks
+
+    all_chunks = get_all_url_chunks(thread_id)
+    # Strip embeddings before passing chunks to the LLM / citations
+    clean_chunks = [{k: v for k, v in c.items() if k != "embedding"} for c in all_chunks]
+
+    answer = await map_reduce_answer(clean_chunks, question)
+    if project_instructions:
+        answer = f"*Project context applied.*\n\n{answer}"
+
+    async def _stream() -> AsyncIterator[str]:
+        yield answer
+
+    return _stream(), clean_chunks
+
+
+def _should_use_analytics(intent: Intent, csv_docs: list, has_attachment: bool) -> bool:
+    return bool(csv_docs) and has_attachment and intent not in (Intent.CASUAL,)
 
 
 async def answer_question_stream(
@@ -92,25 +255,85 @@ async def answer_question_stream(
 ) -> tuple[AsyncIterator[str], list[Citation]]:
     start = time.perf_counter()
 
-    # Build memory context — only from current thread to avoid cross-thread contamination
+    # Memory: strictly scoped to this thread only
     recent = await message_repo.list_by_thread(session, thread_id, limit=8)
     memory = [{"role": m.role, "content": m.content} for m in recent]
 
-    # Resolve thread-scoped document IDs
-    thread_doc_rows = await session.execute(
-        select(ThreadDocument.document_id).where(ThreadDocument.thread_id == thread_id)
-    )
-    thread_doc_ids = [r[0] for r in thread_doc_rows]
+    # Load thread docs and briefly wait for newly attached files to finish indexing.
+    thread_docs = await _await_attached_documents_ready(session, thread_id, attachments)
+    thread_doc_ids = [d.id for d in thread_docs]
+    pending_doc_count = sum(1 for d in thread_docs if d.status in ("pending", "processing"))
 
-    token_stream, chunks, _ = await run_rag_pipeline(
-        query=question,
-        user_id=user_id,
-        user_role=user_role,
-        thread_doc_ids=thread_doc_ids or None,
-        memory_messages=memory,
-    )
+    # Scope retrieval to the file(s) uploaded with this message; fall back to all thread docs.
+    has_attachment = bool(attachments)
+    retrieval_doc_ids = _active_retrieval_doc_ids(attachments, thread_docs, thread_doc_ids)
 
-    citations = _build_citations(chunks)
+    # When the user uploads a new file, wipe conversation memory passed to the LLM.
+    # Previous-file answers in memory cause the model to answer about the old file
+    # even when the retrieved chunk is from the new one.
+    effective_memory = [] if has_attachment else memory
+
+    # ── URL ingestion ─────────────────────────────────────────────────────────
+    # Fetch, embed, and cache ALL URL chunks in Redis so retrieval can use them.
+    has_url_cache = False
+    url_match = _URL_RE.search(question)
+    if url_match:
+        from app.services.url_ingestion_service import (
+            has_url_cache as _check_cache,
+            ingest_url,
+        )
+        url = _unwrap_redirect_url(url_match.group(0).rstrip(".,;)"))
+        has_url_cache = await ingest_url(thread_id, url) or _check_cache(thread_id)
+    else:
+        # For follow-up questions (no URL in the message), still use any URL
+        # content cached from earlier messages in this thread.
+        from app.services.url_ingestion_service import has_url_cache as _check_cache
+        has_url_cache = _check_cache(thread_id)
+
+    # Lightweight file descriptors forwarded to the pipeline for semantic file selection.
+    thread_docs_meta = [
+        {"id": d.id, "filename": d.filename, "metadata_json": d.metadata_json}
+        for d in thread_docs
+        if d.id in (retrieval_doc_ids or thread_doc_ids)
+    ]
+
+    thread = await session.get(Thread, thread_id)
+    project_instructions = await _load_project_instructions(session, thread)
+
+    # ── Query routing ─────────────────────────────────────────────────────────
+    intent = classify(question)
+    csv_docs = _active_csv_docs(thread_docs, retrieval_doc_ids)
+
+    if _should_use_analytics(intent, csv_docs, has_attachment):
+        intent = Intent.ANALYTICS
+
+    if intent == Intent.ANALYTICS and csv_docs:
+        token_stream, chunks, _ = await run_analytics_pipeline(
+            query=question,
+            thread_id=thread_id,
+            csv_documents=csv_docs,
+            memory_messages=effective_memory,
+            project_instructions=project_instructions,
+        )
+    elif has_url_cache and _COMPREHENSIVE_RE.search(question):
+        # User asked for full coverage of a URL page → map-reduce all cached chunks.
+        token_stream, chunks = await _run_map_reduce(thread_id, question, project_instructions)
+    else:
+        token_stream, chunks, _ = await run_rag_pipeline(
+            query=question,
+            user_id=user_id,
+            user_role=user_role,
+            thread_id=thread_id,
+            thread_doc_ids=retrieval_doc_ids,
+            memory_messages=effective_memory,
+            project_instructions=project_instructions,
+            pending_doc_count=pending_doc_count,
+            thread_docs_meta=thread_docs_meta,
+            has_attachment=has_attachment,
+            has_url_cache=has_url_cache,
+        )
+
+    citations = _build_citations(chunks, query=question)
 
     session.add(Message(
         thread_id=thread_id,
@@ -124,7 +347,8 @@ async def answer_question_stream(
     async def _collect_and_persist() -> AsyncIterator[str]:
         parts: list[str] = []
         async for token in token_stream:
-            parts.append(token)
+            if not token.startswith("\n[SUGGESTIONS]:"):
+                parts.append(token)
             yield token
         await _persist_after_stream(
             session=session,

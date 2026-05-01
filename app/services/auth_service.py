@@ -132,12 +132,13 @@ async def google_login_with_auth_code(session: AsyncSession, code: str, redirect
     settings = get_settings()
     if not settings.google_client_id or not settings.google_client_secret:
         raise AuthError("Google OAuth not configured")
+    effective_redirect_uri = settings.google_redirect_uri or redirect_uri
 
     payload = {
         "code": code,
         "client_id": settings.google_client_id,
         "client_secret": settings.google_client_secret,
-        "redirect_uri": redirect_uri,
+        "redirect_uri": effective_redirect_uri,
         "grant_type": "authorization_code",
     }
     async with httpx.AsyncClient(timeout=30) as client:
@@ -174,10 +175,11 @@ def build_google_auth_url(redirect_uri: str, state: str) -> str:
     settings = get_settings()
     if not settings.google_client_id:
         raise AuthError("Google OAuth not configured")
+    effective_redirect_uri = settings.google_redirect_uri or redirect_uri
 
     params = {
         "client_id": settings.google_client_id,
-        "redirect_uri": redirect_uri,
+        "redirect_uri": effective_redirect_uri,
         "response_type": "code",
         "scope": "openid email profile",
         "state": state,

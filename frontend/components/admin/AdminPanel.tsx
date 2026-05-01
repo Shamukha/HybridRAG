@@ -1,16 +1,17 @@
 "use client";
 import { useEffect, useState } from "react";
-import { BarChart2, Search, Shield, Users, X } from "lucide-react";
+import { BarChart2, Activity, Search, Shield, Users, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import UserTable from "./UserTable";
 import AssignRole from "./AssignRole";
 import UserAnalyticsPanel from "./UserAnalyticsPanel";
+import UserActivityPanel from "./UserActivityPanel";
 import { getAdminUsers } from "@/lib/api";
 import type { AdminUser } from "@/types";
 
-type Tab = "users" | "analytics";
+type Tab = "users" | "analytics" | "activity";
 
 interface Props {
   readonly onClose: () => void;
@@ -86,6 +87,18 @@ export default function AdminPanel({ onClose }: Props) {
                 <BarChart2 className="w-3.5 h-3.5" />
                 Analytics
               </button>
+              <button
+                type="button"
+                onClick={() => setTab("activity")}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                  tab === "activity"
+                    ? "bg-white text-text-primary shadow-sm"
+                    : "text-text-muted hover:text-text-primary"
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5" />
+                Activity
+              </button>
             </div>
             <button
               onClick={onClose}
@@ -96,7 +109,17 @@ export default function AdminPanel({ onClose }: Props) {
           </div>
         </div>
 
-        {tab === "users" ? (
+        {tab === "analytics" && (
+          <div className="p-8">
+            <UserAnalyticsPanel />
+          </div>
+        )}
+        {tab === "activity" && (
+          <div className="p-8">
+            <UserActivityPanel users={users} />
+          </div>
+        )}
+        {tab === "users" && (
           <div className="p-8 grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Users table */}
             <div className="lg:col-span-2 space-y-4">
@@ -160,10 +183,6 @@ export default function AdminPanel({ onClose }: Props) {
                 </CardContent>
               </Card>
             </div>
-          </div>
-        ) : (
-          <div className="p-8">
-            <UserAnalyticsPanel />
           </div>
         )}
       </div>

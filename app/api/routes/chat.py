@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import datetime, timezone
 from typing import Annotated, AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -10,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import require_role
-from app.db.models import Message, MessageFeedback, Thread, User
+from app.db.models import Message, MessageFeedback, Project, Thread, User
 from app.db.session import get_db
 from app.repositories import thread_repo
 from app.schemas.chat import (
@@ -20,10 +21,15 @@ from app.schemas.chat import (
     FeedbackOut,
     FeedbackRequest,
     MessageOut,
+    ProjectCreate,
+    ProjectOut,
+    ProjectSummaryOut,
+    ProjectUpdate,
     ThreadOut,
     ThreadSummaryOut,
 )
 from app.services.rag_service import answer_question, answer_question_stream
+from app.services.project_summary_service import refresh_project_summary
 from app.services.summary_service import refresh_summary
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -35,11 +41,120 @@ _THREAD_NOT_FOUND = "Thread not found"
 _404 = {404: {"description": _THREAD_NOT_FOUND}}
 
 
+# ── Project CRUD ───────────────────────────────────────────────────────────────
+
+_PROJECT_NOT_FOUND = "Project not found"
+_404_PROJECT = {404: {"description": _PROJECT_NOT_FOUND}}
+
+
+@router.post("/projects", response_model=ProjectOut)
+async def create_project_route(payload: ProjectCreate, db: _DB, user: _VIEWER):
+    now = datetime.now(timezone.utc)
+    project = Project(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        name=payload.name,
+        description=payload.description,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(project)
+    await db.flush()
+    await db.refresh(project)
+    await db.commit()
+    return project
+
+
+@router.get("/projects", response_model=list[ProjectOut])
+async def list_projects_route(db: _DB, user: _VIEWER):
+    from sqlalchemy import select as sa_select
+    rows = list(
+        (await db.scalars(
+            sa_select(Project)
+            .where(Project.user_id == user.id)
+            .order_by(Project.updated_at.desc())
+        )).all()
+    )
+    return rows
+
+
+@router.get("/projects/{project_id}", response_model=ProjectOut, responses=_404_PROJECT)
+async def get_project_route(project_id: str, db: _DB, user: _VIEWER):
+    project = await db.get(Project, project_id)
+    if not project or project.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
+    return project
+
+
+@router.patch("/projects/{project_id}", response_model=ProjectOut, responses=_404_PROJECT)
+async def update_project_route(project_id: str, payload: ProjectUpdate, db: _DB, user: _VIEWER):
+    project = await db.get(Project, project_id)
+    if not project or project.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
+    if payload.name is not None:
+        project.name = payload.name
+    if payload.description is not None:
+        project.description = payload.description
+    if payload.instructions is not None:
+        project.instructions = payload.instructions
+    project.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(project)
+    return project
+
+
+@router.delete("/projects/{project_id}", responses=_404_PROJECT)
+async def delete_project_route(project_id: str, db: _DB, user: _VIEWER):
+    project = await db.get(Project, project_id)
+    if not project or project.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
+    await db.delete(project)
+    await db.commit()
+    return {"ok": True}
+
+
+@router.get("/projects/{project_id}/summary", response_model=ProjectSummaryOut, responses=_404_PROJECT)
+async def get_project_summary_route(project_id: str, db: _DB, user: _VIEWER):
+    project = await db.get(Project, project_id)
+    if not project or project.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
+    return ProjectSummaryOut(
+        project_id=project_id,
+        summary=project.summary,
+        summary_updated_at=project.summary_updated_at,
+    )
+
+
+@router.post("/projects/{project_id}/summary/regenerate", response_model=ProjectSummaryOut, responses=_404_PROJECT)
+async def regenerate_project_summary_route(project_id: str, db: _DB, user: _VIEWER):
+    project = await db.get(Project, project_id)
+    if not project or project.user_id != user.id:
+        raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
+    summary = await refresh_project_summary(db, project)
+    await db.commit()
+    return ProjectSummaryOut(
+        project_id=project_id,
+        summary=summary,
+        summary_updated_at=project.summary_updated_at,
+    )
+
+
 # ── Thread CRUD ────────────────────────────────────────────────────────────────
 
-@router.post("/threads", response_model=ThreadOut)
+@router.post("/threads", response_model=ThreadOut, responses={403: {"description": "Invalid project_id"}})
 async def create_thread_route(payload: CreateThreadRequest, db: _DB, user: _VIEWER):
-    thread = Thread(id=str(uuid.uuid4()), user_id=user.id, title=payload.title)
+    # Validate project ownership when project_id is provided
+    if payload.project_id:
+        project = await db.get(Project, payload.project_id)
+        if not project or project.user_id != user.id:
+            raise HTTPException(status_code=403, detail="Invalid project_id")
+
+    thread = Thread(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        title=payload.title,
+        project_id=payload.project_id,
+    )
     thread = await thread_repo.create(db, thread)
     await db.commit()
     return thread

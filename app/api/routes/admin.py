@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_role
-from app.db.models import QueryLog, Role, User
+from app.db.models import Document, Message, QueryLog, Role, Thread, User
 from app.db.session import get_db
 from app.schemas.admin import AssignRoleRequest, RoleUpdateRequest, UserAdminOut
 
@@ -76,7 +76,7 @@ async def list_users_route(db: _DB, _: _MANAGER):
     return list(rows)
 
 
-@router.put("/users/{user_id}/role", response_model=UserAdminOut, responses={**_400, **_404})
+@router.put("/users/{user_id}/role", response_model=UserAdminOut, responses={400: {"description": _ERR_INVALID_ROLE}, 404: {"description": _ERR_USER_NOT_FOUND}})
 async def update_user_role_route(user_id: int, payload: RoleUpdateRequest, db: _DB, _: _ADMIN):
     if payload.role not in _VALID_ROLES:
         raise HTTPException(status_code=400, detail=_ERR_INVALID_ROLE)
@@ -164,3 +164,85 @@ async def per_user_analytics_route(db: _DB, _: _MANAGER):
             **stats,
         })
     return result
+
+
+# ── User activity (threads / messages / documents) ─────────────────────────────
+
+_404_USER = {404: {"description": _ERR_USER_NOT_FOUND}}
+
+
+@router.get("/users/{user_id}/threads", responses=_404_USER)
+async def get_user_threads_route(user_id: int, db: _DB, _: _MANAGER):
+    """Return all threads belonging to a user (manager/admin only)."""
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail=_ERR_USER_NOT_FOUND)
+    rows = list(
+        (await db.scalars(
+            select(Thread)
+            .where(Thread.user_id == user_id)
+            .order_by(Thread.updated_at.desc())
+        )).all()
+    )
+    return [
+        {
+            "id": t.id,
+            "title": t.title,
+            "message_count": t.message_count,
+            "project_id": t.project_id,
+            "created_at": t.created_at,
+            "updated_at": t.updated_at,
+        }
+        for t in rows
+    ]
+
+
+@router.get("/users/{user_id}/threads/{thread_id}/messages", responses=_404_USER)
+async def get_user_thread_messages_route(user_id: int, thread_id: str, db: _DB, _: _MANAGER):
+    """Return all messages in a specific thread owned by a user (manager/admin only)."""
+    thread = await db.get(Thread, thread_id)
+    if not thread or thread.user_id != user_id:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    rows = list(
+        (await db.scalars(
+            select(Message)
+            .where(Message.thread_id == thread_id)
+            .order_by(Message.created_at.asc())
+        )).all()
+    )
+    return [
+        {
+            "id": m.id,
+            "role": m.role,
+            "content": m.content,
+            "attachments_json": m.attachments_json,
+            "created_at": m.created_at,
+        }
+        for m in rows
+    ]
+
+
+@router.get("/users/{user_id}/documents", responses=_404_USER)
+async def get_user_documents_route(user_id: int, db: _DB, _: _MANAGER):
+    """Return all documents uploaded by a user (manager/admin only)."""
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail=_ERR_USER_NOT_FOUND)
+    rows = list(
+        (await db.scalars(
+            select(Document)
+            .where(Document.owner_id == user_id)
+            .order_by(Document.created_at.desc())
+        )).all()
+    )
+    return [
+        {
+            "id": d.id,
+            "filename": d.filename,
+            "content_type": d.content_type,
+            "status": d.status,
+            "allowed_roles": d.allowed_roles,
+            "created_at": d.created_at,
+        }
+        for d in rows
+    ]

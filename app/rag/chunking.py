@@ -123,8 +123,15 @@ def _recursive_split(text: str, chunk_size: int, overlap: int) -> list[str]:
 
 # ── Stage 4: Semantic merging ─────────────────────────────────────────────────
 
+_SEMANTIC_MERGE_MIN_CHUNKS = 12  # skip extra embedding pass for small docs
+
+
 def _semantic_merge(chunks: list[str], threshold: float) -> list[str]:
     if len(chunks) <= 1:
+        return chunks
+
+    # Skip semantic merge for small batches — saves a full embedding pass
+    if len(chunks) < _SEMANTIC_MERGE_MIN_CHUNKS:
         return chunks
 
     from app.rag.embeddings import embed_texts  # lazy — avoids circular import

@@ -19,13 +19,14 @@ def _get_redis() -> redis_lib.Redis:
     return redis_lib.from_url(settings.redis_url, decode_responses=True)
 
 
-def _exact_key(query: str, user_id: int) -> str:
-    raw = f"{user_id}:{query.strip().lower()}"
+def _exact_key(query: str, user_id: int, thread_id: str) -> str:
+    # Key is scoped to user + thread — prevents cross-thread cache hits
+    raw = f"{user_id}:{thread_id}:{query.strip().lower()}"
     return _CACHE_KEY_PREFIX + hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
-def _index_key(user_id: int) -> str:
-    return f"{_INDEX_KEY}:{user_id}"
+def _index_key(user_id: int, thread_id: str) -> str:
+    return f"{_INDEX_KEY}:{user_id}:{thread_id}"
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -37,18 +38,18 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (mag_a * mag_b)
 
 
-def cache_lookup(query: str, user_id: int) -> dict | None:
+def cache_lookup(query: str, user_id: int, thread_id: str) -> dict | None:
     settings = get_settings()
     threshold = settings.semantic_cache_threshold
     r = _get_redis()
 
-    # Fast path: exact-text hash match scoped to this user
-    exact = r.get(_exact_key(query, user_id))
+    # Fast path: exact-text hash match scoped to this user + thread
+    exact = r.get(_exact_key(query, user_id, thread_id))
     if exact:
         return json.loads(exact)
 
-    # Slow path: vector similarity over this user's recent entries
-    idx_key = _index_key(user_id)
+    # Slow path: vector similarity over this thread's recent entries only
+    idx_key = _index_key(user_id, thread_id)
     index_raw = r.get(idx_key)
     if not index_raw:
         return None
@@ -73,28 +74,28 @@ def cache_lookup(query: str, user_id: int) -> dict | None:
     return None
 
 
-def cache_store(query: str, payload: dict, user_id: int) -> None:
+def cache_store(query: str, payload: dict, user_id: int, thread_id: str) -> None:
     settings = get_settings()
     r = _get_redis()
     ttl = settings.semantic_cache_ttl
 
-    # Store under a user-scoped hash so different users don't share cached answers
-    raw = f"{user_id}:{query.strip().lower()}"
+    # Key scoped to user + thread — strict session isolation
+    raw = f"{user_id}:{thread_id}:{query.strip().lower()}"
     key = hashlib.md5(raw.encode("utf-8")).hexdigest()
     payload_json = json.dumps(payload)
 
     r.setex(_CACHE_KEY_PREFIX + key, ttl, payload_json)
 
-    # Maintain a per-user vector index for near-duplicate matching
+    # Maintain a per-thread vector index for near-duplicate matching
     query_vec = embed_query(query)
-    idx_key = _index_key(user_id)
+    idx_key = _index_key(user_id, thread_id)
     index_raw = r.get(idx_key)
     index: list[dict] = json.loads(index_raw) if index_raw else []
 
     index = [e for e in index if e["key"] != key]
     index.append({"key": key, "embedding": query_vec, "ts": int(time.time())})
 
-    if len(index) > 500:
-        index = sorted(index, key=lambda x: x["ts"])[-500:]
+    if len(index) > 200:
+        index = sorted(index, key=lambda x: x["ts"])[-200:]
 
     r.setex(idx_key, ttl * 2, json.dumps(index))

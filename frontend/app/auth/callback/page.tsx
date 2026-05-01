@@ -20,7 +20,8 @@ function CallbackContent() {
       router.replace("/login");
       return;
     }
-    const redirectUri = `${window.location.origin}/auth/callback`;
+    const redirectUri = process.env.NEXT_PUBLIC_GOOGLE_REDIRECT_URI
+      ?? `${window.location.origin}/auth/callback`;
     googleCodeExchange(code, redirectUri)
       .then(async (tokens) => {
         setTokens(tokens.access_token, tokens.refresh_token);

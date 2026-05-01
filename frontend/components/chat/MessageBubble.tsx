@@ -34,10 +34,10 @@ function CopyButton({ text, className = "" }: Readonly<{ text: string; className
       type="button"
       onClick={copy}
       title={copied ? "Copied!" : "Copy"}
-      className={`flex items-center gap-1 text-[10px] rounded-lg px-2 py-1 transition-colors ${className}`}
+      className={`flex items-center gap-1 text-[11px] font-medium rounded-lg px-2.5 py-1 border transition-colors ${className}`}
     >
       {copied
-        ? <><Check className="w-3 h-3" /><span>Copied</span></>
+        ? <><Check className="w-3 h-3" /><span>Copied!</span></>
         : <><Copy className="w-3 h-3" /><span>Copy</span></>}
     </button>
   );
@@ -264,13 +264,15 @@ export default function MessageBubble({ message, onSuggestionClick }: Props) {
           )}
         </div>
 
-        {/* Citation chips */}
-        {!isUser && uniqueCitations.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-            <span className="text-[10px] text-text-muted mr-0.5">Sources:</span>
-            {uniqueCitations.map((c) => (
-              <CitationChip key={`${c.document_id}-${c.chunk_id}`} c={c} />
-            ))}
+        {/* Sources section — always rendered for completed assistant messages */}
+        {!isUser && !message.isStreaming && message.content && (
+          <div className="flex flex-wrap items-center gap-1.5 mt-1 w-full">
+            <span className="text-[10px] font-medium text-text-muted mr-0.5">Sources:</span>
+            {uniqueCitations.length > 0
+              ? uniqueCitations.map((c) => (
+                  <CitationChip key={`${c.document_id}-${c.chunk_id}`} c={c} />
+                ))
+              : <span className="text-[10px] text-text-muted italic">No document source</span>}
           </div>
         )}
 
@@ -293,8 +295,8 @@ export default function MessageBubble({ message, onSuggestionClick }: Props) {
               text={message.content}
               className={
                 isUser
-                  ? "text-white/60 hover:text-white/90 hover:bg-white/10"
-                  : "text-text-muted hover:text-text-secondary hover:bg-gray-100"
+                  ? "text-white/70 border-white/30 hover:text-white hover:bg-white/15"
+                  : "text-gray-500 border-gray-200 bg-white hover:text-gray-700 hover:bg-gray-50"
               }
             />
           )}

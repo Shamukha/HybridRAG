@@ -42,8 +42,47 @@ export interface Message {
 export interface Thread {
   id: string;
   title: string;
+  project_id?: string | null;
+  summary?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description?: string | null;
+  summary?: string | null;
+  summary_updated_at?: string | null;
+  instructions?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminThread {
+  id: string;
+  title: string;
+  message_count: number;
+  project_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminMessage {
+  id: number;
+  role: string;
+  content: string;
+  attachments_json: { name: string; size: number; type: string }[] | null;
+  created_at: string;
+}
+
+export interface AdminDocument {
+  id: number;
+  filename: string;
+  content_type: string;
+  status: string;
+  allowed_roles: string[];
+  created_at: string;
 }
 
 export interface UploadedFile {

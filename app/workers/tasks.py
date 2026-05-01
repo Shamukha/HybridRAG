@@ -76,6 +76,7 @@ async def _ingest_async(
             }
 
             is_pdf = filename.lower().endswith(".pdf") or "pdf" in (content_type or "").lower()
+            is_data = filename.lower().endswith((".csv", ".xlsx", ".xls"))
 
             if is_pdf:
                 pages = parse_pdf_pages(content)
@@ -128,21 +129,21 @@ async def _ingest_async(
                 ))
 
             elapsed = round((time.perf_counter() - start) * 1000, 2)
+
+            # Build a brief semantic summary from the first few chunks so the
+            # file selector can match queries to the right file via cosine similarity.
+            summary_text = " ".join(c.text[:200] for c in chunks[:3]).strip()[:500]
+
             doc.status = "ready"
             doc.metadata_json = {
                 **doc.metadata_json,
                 "chunk_count": len(chunks),
                 "ingestion_ms": elapsed,
                 "page_count": len(pages) if is_pdf else None,
+                "document_type": "data" if is_data else "document",
+                "summary": summary_text,
             }
             await session.commit()
-
-            # Auto-tag in background — failure must not affect ingestion status
-            tags = await _auto_tag(chunks[:6])
-            if tags:
-                doc.metadata_json = {**doc.metadata_json, "tags": tags}
-                await session.commit()
-
             return {"document_id": document_id, "chunk_count": len(chunks), "status": "ready"}
 
         except Exception:

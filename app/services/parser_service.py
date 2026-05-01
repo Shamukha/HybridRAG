@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import unicodedata
+import zipfile
 from functools import lru_cache
 from io import BytesIO
 import json
@@ -64,7 +65,14 @@ def _ocr_image(image_bytes: bytes) -> str:
     try:
         import numpy as np
         ocr = _get_paddle_ocr()
-        image_np = np.array(Image.open(BytesIO(image_bytes)).convert("RGB"))
+        img = Image.open(BytesIO(image_bytes)).convert("RGB")
+        # Improve OCR quality for screenshots/scans with tiny text.
+        w, h = img.size
+        if min(w, h) < 1400:
+            scale = max(1.0, 1400 / float(min(w, h)))
+            img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+        img = img.convert("L").point(lambda p: 255 if p > 165 else 0).convert("RGB")
+        image_np = np.array(img)
         return "\n".join(_extract_ocr_lines(ocr.ocr(image_np)))
     except Exception as exc:
         logger.warning("PaddleOCR failed (%s): %s", type(exc).__name__, exc)
@@ -266,7 +274,7 @@ def parse_url(url: str) -> str:
     for tag in soup(_NOISE_TAGS):
         tag.decompose()
 
-    # Prefer a focused content container
+    # Prefer a focused content container, but fall back to full body if sparse.
     main = (
         soup.find("main")
         or soup.find("article")
@@ -277,24 +285,69 @@ def parse_url(url: str) -> str:
     )
 
     lines: list[str] = []
+    seen: set[str] = set()
     for elem in main.find_all(
-        ["h1", "h2", "h3", "h4", "h5", "p", "li", "pre", "blockquote", "td", "th"]
+        ["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre", "blockquote", "td", "th", "dt", "dd", "caption", "summary"]
     ):
         text = elem.get_text(" ", strip=True)
         if len(text) < 3:
             continue
+        key = " ".join(text.lower().split())[:220]
+        if key in seen:
+            continue
+        seen.add(key)
         tag_name = elem.name
-        if tag_name in ("h1", "h2", "h3", "h4", "h5"):
+        if tag_name in ("h1", "h2", "h3", "h4", "h5", "h6"):
             lines.append("\n" + "#" * int(tag_name[1]) + " " + text)
         elif tag_name in ("pre", "blockquote"):
             lines.append("\n```\n" + text + "\n```")
+        elif tag_name == "li":
+            lines.append("- " + text)
         else:
             lines.append(text)
 
-    return _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
+    text = _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
+    if len(text) < 1200 and soup.body:
+        fallback = "\n".join(line.strip() for line in soup.body.get_text("\n").splitlines() if line.strip())
+        if len(fallback) > len(text):
+            text = fallback
+    return text
+
+
+_SUPPORTED_EXTENSIONS = {
+    ".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls",
+    ".csv", ".html", ".htm", ".json", ".xml", ".gif",
+    ".png", ".jpg", ".jpeg", ".tiff", ".bmp", ".webp",
+    ".txt", ".md",
+}
+
+
+def parse_zip(content: bytes) -> str:
+    """Extract and parse all supported files inside a ZIP archive."""
+    parts: list[str] = []
+    try:
+        with zipfile.ZipFile(BytesIO(content)) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+                if ext not in _SUPPORTED_EXTENSIONS:
+                    continue
+                try:
+                    file_bytes = zf.read(name)
+                    text = parse_bytes(file_bytes, name)
+                    if text.strip():
+                        parts.append(f"=== File: {name} ===\n{text}")
+                except Exception as exc:
+                    logger.warning("ZIP member parse failed (%s): %s", name, exc)
+    except zipfile.BadZipFile as exc:
+        logger.warning("Bad ZIP file: %s", exc)
+    return "\n\n".join(parts)
 
 
 _EXT_PARSERS: list[tuple[tuple[str, ...], object]] = [
+    ((".zip",), parse_zip),
     ((".pdf",), parse_pdf),
     ((".docx", ".doc"), parse_docx),
     ((".pptx", ".ppt"), parse_pptx),
@@ -310,6 +363,7 @@ _EXT_PARSERS: list[tuple[tuple[str, ...], object]] = [
 
 _CTYPE_PARSERS: list[tuple[str, object]] = [
     ("pdf", parse_pdf),
+    ("zip", parse_zip),
     ("spreadsheetml", parse_xlsx),
     ("ms-excel", parse_xls),
     ("csv", parse_csv),

@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # Google OAuth
     google_client_id: str | None = Field(default=None, alias="GOOGLE_CLIENT_ID")
     google_client_secret: str | None = Field(default=None, alias="GOOGLE_CLIENT_SECRET")
+    google_redirect_uri: str | None = Field(default=None, alias="GOOGLE_REDIRECT_URI")
 
     # Database
     database_url: str = Field(
@@ -58,8 +59,8 @@ class Settings(BaseSettings):
 
     # Embeddings + Reranking
     embedding_model: str = Field(default="sentence-transformers/all-MiniLM-L6-v2", alias="EMBEDDING_MODEL")
-    # ms-marco-MiniLM-L-6-v2 is ~4x faster than bge-reranker-large with comparable top-5 quality
-    reranker_model: str = Field(default="cross-encoder/ms-marco-MiniLM-L-6-v2", alias="RERANKER_MODEL")
+    # ms-marco-MiniLM-L6-v2 is ~4x faster than bge-reranker-large with comparable top-5 quality
+    reranker_model: str = Field(default="cross-encoder/ms-marco-MiniLM-L6-v2", alias="RERANKER_MODEL")
     embed_batch_size: int = Field(default=64, alias="EMBED_BATCH_SIZE")
     embed_cache_ttl: int = Field(default=600, alias="EMBED_CACHE_TTL")
 
@@ -71,10 +72,10 @@ class Settings(BaseSettings):
     pdf_ocr_threshold: int = Field(default=100, alias="PDF_OCR_THRESHOLD")
 
     # Retrieval
-    retrieval_candidate_k: int = Field(default=25, alias="RETRIEVAL_CANDIDATE_K")
-    retrieval_top_k: int = Field(default=5, alias="RETRIEVAL_TOP_K")
+    retrieval_candidate_k: int = Field(default=30, alias="RETRIEVAL_CANDIDATE_K")
+    retrieval_top_k: int = Field(default=8, alias="RETRIEVAL_TOP_K")
     retrieval_keyword_k: int = Field(default=20, alias="RETRIEVAL_KEYWORD_K")
-    context_token_budget: int = Field(default=3200, alias="CONTEXT_TOKEN_BUDGET")
+    context_token_budget: int = Field(default=5000, alias="CONTEXT_TOKEN_BUDGET")
     retrieval_cache_ttl: int = Field(default=1800, alias="RETRIEVAL_CACHE_TTL")
 
     # Milvus index / search tuning

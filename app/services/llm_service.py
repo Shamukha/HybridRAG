@@ -17,6 +17,7 @@ _jinja_env = Environment(loader=FileSystemLoader(str(_PROMPTS_DIR)), autoescape=
 _DEFAULT_TEMPLATE = "rag_prompt.j2"
 
 _INTENT_TEMPLATE_MAP: dict[str, str] = {
+    "casual":   "casual_prompt.j2",
     "compare":  "compare_prompt.j2",
     "extract":  "extract_prompt.j2",
     "openqa":   "openqa_prompt.j2",
@@ -38,10 +39,31 @@ def render_prompt(
     chunks: list[dict],
     memory_messages: list[dict],
     intent: str = "question",
+    project_instructions: str | None = None,
 ) -> str:
     template_name = _INTENT_TEMPLATE_MAP.get(intent, _DEFAULT_TEMPLATE)
     template = _jinja_env.get_template(template_name)
-    return template.render(question=question, chunks=chunks, memory_messages=memory_messages)
+    return template.render(
+        question=question,
+        chunks=chunks,
+        memory_messages=memory_messages,
+        project_instructions=project_instructions,
+    )
+
+
+def render_analytics_prompt(
+    question: str,
+    analytics_context: str,
+    memory_messages: list[dict],
+    project_instructions: str | None = None,
+) -> str:
+    template = _jinja_env.get_template("analytics_prompt.j2")
+    return template.render(
+        question=question,
+        analytics_context=analytics_context,
+        memory_messages=memory_messages,
+        project_instructions=project_instructions,
+    )
 
 
 _NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
@@ -65,10 +87,11 @@ def _context_fallback(prompt: str) -> str:
 def _build_payload(prompt: str) -> dict:
     settings = get_settings()
     is_code = "[CODE]" in prompt or "```" in prompt[:500]
+    is_url = "Web Content" in prompt
     return {
         "model": settings.nvidia_model,
         "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 4096 if is_code else 1500,
+        "max_tokens": 4096 if (is_code or is_url) else 2048,
         "temperature": 0.05 if is_code else 0.1,
         "stream": True,
     }

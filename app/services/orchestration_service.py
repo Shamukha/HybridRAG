@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import logging
 import re
 from typing import AsyncIterator
+from urllib.parse import parse_qs, unquote, urlparse
 
 from langchain_core.runnables import RunnableLambda, RunnableSequence
 
@@ -12,17 +15,30 @@ from app.rag.reranker import rerank
 from app.rag.retrieval import hybrid_retrieve
 from app.rag.semantic_cache import cache_lookup, cache_store
 from app.services.intent_service import Intent, classify, needs_doc_context
-from app.services.llm_service import render_prompt, stream_llm
+from app.services.llm_service import render_analytics_prompt, render_prompt, stream_llm
 from app.services.suggestions_service import generate_suggestions
+
+_SUGGESTIONS_TIMEOUT = 3.0
+_NO_SOURCE_BANNER = "**No document source found.** Answering from general knowledge.\n\n"
+_PENDING_DOCS_BANNER = (
+    "**Your uploaded document is still being processed.** "
+    "Please retry in a few seconds for a document-grounded answer.\n\n"
+)
+_DOC_NO_MATCH_BANNER = (
+    "**No relevant content found in your uploaded documents.** "
+    "Answering from general knowledge.\n\n"
+)
 
 logger = logging.getLogger(__name__)
 
 _URL_RE = re.compile(r"https?://[^\s]+", re.I)
 _MULTI_NL = re.compile(r"\n{3,}")
-# Maximum chunks extracted from a single URL (≈ 40 k chars at 4 k/chunk)
-_URL_MAX_CHUNKS = 10
-_URL_CHUNK_SIZE = 4000
-_URL_CHUNK_OVERLAP = 300
+_REFERENTIAL_RE = re.compile(
+    r"\b(it|this|that|them|those|these|uploaded file|the file|the document|above)\b", re.I
+)
+_URL_MAX_CHUNKS = 40
+_URL_CHUNK_SIZE = 4500
+_URL_CHUNK_OVERLAP = 600
 
 _NOISE_TAGS = [
     "script", "style", "noscript", "nav", "footer", "header",
@@ -32,16 +48,54 @@ _CONTENT_IDS = re.compile(r"\b(content|main|article|body|post|entry|text)\b", re
 _CONTENT_CLASSES = re.compile(r"\b(content|main|article|post|entry|text|mw-parser-output)\b", re.I)
 
 
+def _unwrap_redirect_url(raw_url: str) -> str:
+    """
+    Normalize tracking/redirect URLs to the final canonical URL when possible.
+    Handles common patterns like Bing /ck/a links with encoded target in query param `u`.
+    """
+    try:
+        parsed = urlparse(raw_url)
+        host = parsed.netloc.lower()
+        qs = parse_qs(parsed.query)
+
+        # Bing redirect: /ck/a?...&u=a1<base64url(target)>
+        if "bing.com" in host and "/ck/a" in parsed.path:
+            u = (qs.get("u") or [""])[0]
+            if u.startswith("a1"):
+                payload = u[2:]
+                # URL-safe base64 with optional missing padding.
+                padded = payload + ("=" * ((4 - len(payload) % 4) % 4))
+                decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="ignore")
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+            # fallback direct decode if it's a plain encoded URL
+            if u:
+                decoded_u = unquote(u)
+                if decoded_u.startswith(("http://", "https://")):
+                    return decoded_u
+
+        # Generic redirect params
+        for key in ("url", "target", "dest", "destination", "redirect", "redirect_url", "r"):
+            val = (qs.get(key) or [""])[0]
+            if not val:
+                continue
+            decoded = unquote(val)
+            if decoded.startswith(("http://", "https://")):
+                return decoded
+    except Exception:
+        pass
+    return raw_url
+
+
 def _bs_extract_text(html: str) -> str:
-    """Extract well-structured plain text from raw HTML using BeautifulSoup."""
+    """Extract complete structured plain text from raw HTML — no content is skipped."""
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html, "lxml")
 
-    for tag in soup(_NOISE_TAGS):
+    for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
 
-    # Prefer a focused content container when available
     main = (
         soup.find("main")
         or soup.find("article")
@@ -52,21 +106,38 @@ def _bs_extract_text(html: str) -> str:
     )
 
     lines: list[str] = []
+    seen: set[str] = set()
+
     for elem in main.find_all(
-        ["h1", "h2", "h3", "h4", "h5", "p", "li", "pre", "blockquote", "td", "th"]
+        ["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre", "blockquote",
+         "td", "th", "dt", "dd", "caption", "figcaption", "summary"]
     ):
         text = elem.get_text(" ", strip=True)
         if len(text) < 3:
             continue
+        key = " ".join(text.lower().split())[:200]
+        if key in seen:
+            continue
+        seen.add(key)
+
         tag_name = elem.name
-        if tag_name in ("h1", "h2", "h3", "h4", "h5"):
+        if tag_name in ("h1", "h2", "h3", "h4", "h5", "h6"):
             lines.append("\n" + "#" * int(tag_name[1]) + " " + text)
         elif tag_name in ("pre", "blockquote"):
             lines.append("\n```\n" + text + "\n```")
+        elif tag_name == "li":
+            lines.append("- " + text)
         else:
             lines.append(text)
 
-    return _MULTI_NL.sub("\n\n", "\n".join(lines)).strip()
+    text = _MULTI_NL.sub("\n\n", "\n".join(lines)).strip()
+    if len(text) < 1200 and soup.body:
+        fallback = "\n".join(
+            line.strip() for line in soup.body.get_text("\n").splitlines() if line.strip()
+        )
+        if len(fallback) > len(text):
+            text = fallback
+    return text
 
 
 def _split_into_chunks(text: str, url: str) -> list[dict]:
@@ -96,8 +167,9 @@ async def _fetch_url_chunks(url: str) -> list[dict]:
     try:
         import httpx
 
+        final_url = _unwrap_redirect_url(url)
         async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
-            resp = await client.get(url, headers={
+            resp = await client.get(final_url, headers={
                 "User-Agent": (
                     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -105,6 +177,16 @@ async def _fetch_url_chunks(url: str) -> list[dict]:
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.5",
             })
+            if resp.status_code == 403:
+                # Fallback proxy that often returns readable content for anti-bot pages.
+                proxy_url = f"https://r.jina.ai/http://{final_url.removeprefix('https://').removeprefix('http://')}"
+                proxy = await client.get(proxy_url, headers={"User-Agent": "Mozilla/5.0"})
+                proxy.raise_for_status()
+                text = proxy.text.strip()
+                chunks = _split_into_chunks(text, final_url)
+                logger.info("[URL_FETCH] proxy fallback %s → %d chars → %d chunks", final_url, len(text), len(chunks))
+                return chunks
+
             resp.raise_for_status()
             content_type = resp.headers.get("content-type", "")
 
@@ -119,8 +201,8 @@ async def _fetch_url_chunks(url: str) -> list[dict]:
         if not text:
             return []
 
-        chunks = _split_into_chunks(text, url)
-        logger.info("[URL_FETCH] %s → %d chars → %d chunks", url, len(text), len(chunks))
+        chunks = _split_into_chunks(text, final_url)
+        logger.info("[URL_FETCH] %s (from %s) → %d chars → %d chunks", final_url, url, len(text), len(chunks))
         return chunks
 
     except Exception as exc:
@@ -132,84 +214,198 @@ async def run_rag_pipeline(
     query: str,
     user_id: int,
     user_role: str,
+    thread_id: str,
     thread_doc_ids: list[int] | None,
     memory_messages: list[dict],
+    project_instructions: str | None = None,
+    pending_doc_count: int = 0,
+    thread_docs_meta: list[dict] | None = None,
+    has_attachment: bool = False,
+    has_url_cache: bool = False,
 ) -> tuple[AsyncIterator[str], list[dict], list[str]]:
     """
-    Full RAG pipeline.
+    Full RAG pipeline with strict per-thread isolation.
+
+    - Semantic cache is scoped to (user_id, thread_id) — no cross-thread hits.
+    - Retrieval cache is scoped to (user_id, thread_id, doc_ids) — same.
+    - Milvus search is filtered to this thread's documents via extra_doc_ids.
+    - has_url_cache: True when the thread has cached URL content in Redis;
+      _retrieve_step will combine Milvus + URL-cache results.
+    - When no relevant context is found, streams a 'No document source found' banner
+      before the general-knowledge LLM answer.
+
     Returns (token_stream, final_chunks, suggestions).
     """
-    # Step 0: Classify intent — zero-latency, no LLM call
     intent = classify(query)
-    logger.info("[INTENT] query=%r intent=%s", query, intent.value)
+    logger.info("[INTENT] thread=%s query=%r intent=%s", thread_id, query, intent.value)
 
-    # Step 1: Semantic cache check (scoped to this user)
-    cached = cache_lookup(query, user_id)
-    if cached:
-        async def _cached_stream():
-            yield cached["answer"]
-        return _cached_stream(), cached.get("chunks", []), cached.get("suggestions", [])
+    if intent == Intent.CASUAL:
+        return _run_casual(query, memory_messages, project_instructions)
 
-    # Step 1b: URL detection — fetch and chunk all content for complete coverage
-    url_chunks: list[dict] = []
-    url_match = _URL_RE.search(query)
-    if url_match:
-        url = url_match.group(0).rstrip(".,;)")
-        logger.info("[URL_FETCH] detected URL in query: %s", url)
-        url_chunks = await _fetch_url_chunks(url)
+    # Per-thread semantic cache — skip when thread has docs or URL cache.
+    if not thread_doc_ids and not has_url_cache:
+        cached = cache_lookup(query, user_id, thread_id)
+        if cached:
+            logger.info("[CACHE] thread=%s hit", thread_id)
+            async def _cached_stream():
+                yield cached["answer"]
+            return _cached_stream(), cached.get("chunks", []), cached.get("suggestions", [])
 
-    # Steps 2–5: query enhance → retrieve → rerank → optimize
+    # ── RAG pipeline: enhance → file-select → retrieve (Milvus + URL cache) → rerank → optimize
+    chunks = await _run_retrieval_pipeline(
+        query=query,
+        user_id=user_id,
+        user_role=user_role,
+        thread_id=thread_id,
+        thread_doc_ids=thread_doc_ids,
+        memory_messages=memory_messages,
+        thread_docs_meta=thread_docs_meta,
+        has_attachment=has_attachment,
+        has_url_cache=has_url_cache,
+    )
+
+    return _build_rag_response(
+        query=query,
+        chunks=chunks,
+        intent=intent,
+        thread_id=thread_id,
+        thread_doc_ids=thread_doc_ids,
+        pending_doc_count=pending_doc_count,
+        memory_messages=memory_messages,
+        project_instructions=project_instructions,
+        user_id=user_id,
+    )
+
+
+# ── Sub-pipeline helpers (extracted to reduce cognitive complexity) ────────────
+
+def _run_casual(
+    query: str,
+    memory_messages: list[dict],
+    project_instructions: str | None,
+) -> tuple[AsyncIterator[str], list[dict], list[str]]:
+    prompt = render_prompt(
+        question=query, chunks=[], memory_messages=memory_messages,
+        intent="casual", project_instructions=project_instructions,
+    )
+    token_stream = stream_llm(prompt)
+
+    async def _stream() -> AsyncIterator[str]:
+        async for token in token_stream:
+            yield token
+
+    return _stream(), [], []
+
+
+async def _run_retrieval_pipeline(
+    query: str,
+    user_id: int,
+    user_role: str,
+    thread_id: str,
+    thread_doc_ids: list[int] | None,
+    memory_messages: list[dict],
+    thread_docs_meta: list[dict] | None,
+    has_attachment: bool,
+    has_url_cache: bool = False,
+) -> list[dict]:
+    """Run query-enhance → file-select → retrieve → rerank → optimize. Returns final chunks."""
     pipeline: RunnableSequence = (
         RunnableLambda(_query_enhance_step)
+        | RunnableLambda(_file_select_step)
         | RunnableLambda(_retrieve_step)
         | RunnableLambda(_rerank_step)
         | RunnableLambda(_optimize_step)
     )
-
+    retrieval_query = _build_retrieval_query(query, memory_messages)
     state = {
         "query": query,
-        "intent": intent,
+        "retrieval_query": retrieval_query,
         "user_id": user_id,
         "user_role": user_role,
+        "thread_id": thread_id,
         "thread_doc_ids": thread_doc_ids or [],
         "memory_messages": memory_messages,
+        "thread_docs_meta": thread_docs_meta or [],
+        "has_attachment": has_attachment,
+        "has_url_cache": has_url_cache,
     }
     result = await pipeline.ainvoke(state)
+    return result.get("chunks", [])
 
-    # Merge URL-fetched content with retrieved chunks (URL content takes priority)
-    chunks = url_chunks + result.get("chunks", [])
 
-    # Step 6: Open-domain fallback — only if NO chunks at all AND user didn't require doc context.
-    # Never fall back to general knowledge when we have document context.
+def _build_retrieval_query(query: str, memory_messages: list[dict]) -> str:
+    """Expand referential follow-ups with the previous user turn for better recall."""
+    if not _REFERENTIAL_RE.search(query):
+        return query
+    for msg in reversed(memory_messages):
+        if msg.get("role") == "user":
+            prev = (msg.get("content") or "").strip()
+            if prev and prev.lower() != query.strip().lower():
+                return f"{query}\n\nContext from previous user request: {prev}"
+    return query
+
+
+def _build_rag_response(
+    query: str,
+    chunks: list[dict],
+    intent: Intent,
+    thread_id: str,
+    thread_doc_ids: list[int] | None,
+    pending_doc_count: int,
+    memory_messages: list[dict],
+    project_instructions: str | None,
+    user_id: int,
+) -> tuple[AsyncIterator[str], list[dict], list[str]]:
+    import json
+
+    no_source = not chunks
     effective_intent = intent.value
-    if not chunks and not needs_doc_context(query):
+    no_source_banner = _NO_SOURCE_BANNER
+
+    if no_source:
+        has_thread_docs = bool(thread_doc_ids)
+        is_pending = pending_doc_count > 0
+        user_wants_doc = needs_doc_context(query) or bool(_REFERENTIAL_RE.search(query))
+
+        if has_thread_docs and is_pending and user_wants_doc:
+            logger.info(
+                "[INTENT] thread=%s no chunks — docs still processing",
+                thread_id,
+            )
+            async def _pending_stream() -> AsyncIterator[str]:
+                yield _PENDING_DOCS_BANNER
+            return _pending_stream(), [], []
+
+        if has_thread_docs and not is_pending:
+            no_source_banner = _DOC_NO_MATCH_BANNER
+
         effective_intent = "openqa"
-        logger.info("[INTENT] no chunks found — switching to open-domain path")
+        logger.info("[INTENT] thread=%s no chunks — general-knowledge fallback", thread_id)
 
     prompt = render_prompt(
-        question=query,
-        chunks=chunks,
-        memory_messages=memory_messages,
-        intent=effective_intent,
+        question=query, chunks=chunks, memory_messages=memory_messages,
+        intent=effective_intent, project_instructions=project_instructions,
     )
-
-    # Step 7: Stream LLM response + collect for cache + generate suggestions
     token_stream = stream_llm(prompt)
 
     async def _caching_stream() -> AsyncIterator[str]:
         full_answer: list[str] = []
+        if no_source:
+            yield no_source_banner
+            full_answer.append(no_source_banner)
         async for token in token_stream:
             full_answer.append(token)
             yield token
         answer = "".join(full_answer)
-
-        suggestions = await generate_suggestions(query, answer, chunks)
-        cache_store(query, {"answer": answer, "chunks": chunks, "suggestions": suggestions}, user_id)
-
-        # Emit typed SSE events so the frontend can parse them separately
-        if suggestions:
-            import json
-            yield f"\n[SUGGESTIONS]:{json.dumps(suggestions)}"
+        sugg_task = asyncio.create_task(generate_suggestions(query, answer, chunks))
+        if not no_source:
+            cache_store(query, {"answer": answer, "chunks": chunks}, user_id, thread_id)
+        try:
+            suggestions = await asyncio.wait_for(sugg_task, timeout=_SUGGESTIONS_TIMEOUT)
+            if suggestions:
+                yield f"\n[SUGGESTIONS]:{json.dumps(suggestions)}"
+        except Exception:
+            sugg_task.cancel()
 
     return _caching_stream(), chunks, []
 
@@ -217,28 +413,70 @@ async def run_rag_pipeline(
 # ── Pipeline step implementations ─────────────────────────────────────────────
 
 async def _query_enhance_step(state: dict) -> dict:
-    rewritten, embedding = await enhance_query(state["query"])
-    logger.info("[QUERY] original=%r rewritten=%r", state["query"], rewritten)
+    rewritten, embedding = await enhance_query(state.get("retrieval_query") or state["query"])
+    logger.info("[QUERY] thread=%s original=%r rewritten=%r",
+                state["thread_id"], state["query"], rewritten)
     return {**state, "rewritten_query": rewritten, "query_embedding": embedding}
 
 
+def _file_select_step(state: dict) -> dict:
+    """
+    Narrow thread_doc_ids to the file(s) that best match this query.
+    Skipped when the user just uploaded a file (already scoped) or there is ≤1 doc.
+    """
+    doc_ids: list[int] = state.get("thread_doc_ids") or []
+    docs_meta: list[dict] = state.get("thread_docs_meta") or []
+
+    if state.get("has_attachment") or len(doc_ids) <= 1:
+        return state
+
+    from app.rag.file_selector import select_retrieval_files
+
+    selected = select_retrieval_files(
+        query=state["query"],
+        query_embedding=state["query_embedding"],
+        docs_meta=docs_meta,
+    )
+    logger.info(
+        "[FILE_SELECT] thread=%s query=%r selected_doc_ids=%s",
+        state["thread_id"], state["query"], selected,
+    )
+    return {**state, "thread_doc_ids": selected}
+
+
 def _retrieve_step(state: dict) -> dict:
+    # ── Milvus retrieval (indexed files) ──────────────────────────────────────
     try:
-        candidates = hybrid_retrieve(
+        milvus_candidates = hybrid_retrieve(
             query=state["rewritten_query"],
             query_embedding=state["query_embedding"],
             user_id=state["user_id"],
             user_role=state["user_role"],
             thread_doc_ids=state.get("thread_doc_ids"),
+            thread_id=state.get("thread_id", ""),
         )
     except Exception:
-        candidates = []
+        milvus_candidates = []
+
+    # ── URL cache retrieval (live web content) ────────────────────────────────
+    url_candidates: list[dict] = []
+    if state.get("has_url_cache"):
+        from app.core.config import get_settings
+        from app.services.url_ingestion_service import search_url_chunks
+        url_candidates = search_url_chunks(
+            thread_id=state["thread_id"],
+            query_embedding=state["query_embedding"],
+            top_k=get_settings().retrieval_top_k,
+        )
+
+    # URL chunks come first so the reranker sees them alongside Milvus chunks.
+    # chunk_ids are non-overlapping (Milvus uses UUIDs; URL uses "url-N").
+    candidates = url_candidates + milvus_candidates
 
     logger.info(
-        "[RETRIEVAL] query=%r candidates=%d top_scores=%s",
-        state["query"],
-        len(candidates),
-        [round(c.get("fused_score", 0.0), 4) for c in candidates[:5]],
+        "[RETRIEVAL] thread=%s query=%r url=%d milvus=%d total=%d",
+        state["thread_id"], state["query"],
+        len(url_candidates), len(milvus_candidates), len(candidates),
     )
     return {**state, "candidates": candidates}
 
@@ -251,7 +489,8 @@ def _rerank_step(state: dict) -> dict:
         top_k=get_settings().retrieval_top_k,
     )
     logger.info(
-        "[RERANK] top_%d chunks: %s",
+        "[RERANK] thread=%s top_%d chunks: %s",
+        state["thread_id"],
         len(reranked),
         [{"file": c.get("filename", "?"), "score": round(c.get("rerank_score", 0.0), 4)}
          for c in reranked[:5]],
@@ -261,5 +500,71 @@ def _rerank_step(state: dict) -> dict:
 
 def _optimize_step(state: dict) -> dict:
     optimized = optimize_context(state["query"], state["reranked"])
-    logger.info("[CONTEXT] final_chunks=%d", len(optimized))
+    logger.info("[CONTEXT] thread=%s final_chunks=%d", state["thread_id"], len(optimized))
     return {**state, "chunks": optimized}
+
+
+# ── Analytics pipeline (CSV / Excel) ──────────────────────────────────────────
+
+async def run_analytics_pipeline(
+    query: str,
+    thread_id: str,
+    csv_documents: list[dict],
+    memory_messages: list[dict],
+    project_instructions: str | None = None,
+) -> tuple[AsyncIterator[str], list[dict], list[str]]:
+    """
+    Deterministic analytics path for CSV / Excel files.
+
+    pandas computes all numbers; the LLM only formats and explains results.
+    No cross-thread cache — results are streamed fresh every call.
+    """
+    from app.services.data_analytics_service import build_analytics_context, load_and_analyze
+
+    logger.info("[ANALYTICS] thread=%s files=%s", thread_id, [d["filename"] for d in csv_documents])
+
+    # Load and compute stats for all CSV files concurrently (max 3)
+    tasks = [
+        load_and_analyze(d["storage_key"], d["filename"], query)
+        for d in csv_documents[:3]
+    ]
+    results = await asyncio.gather(*tasks)
+
+    valid = [(fname, stats) for fname, stats in results if stats]
+    if not valid:
+        # No usable data — stream a clear failure message
+        async def _no_data():
+            yield "**Could not read the data file.** The file may be empty or in an unsupported format."
+        return _no_data(), [], []
+
+    analytics_context = build_analytics_context(valid)
+    prompt = render_analytics_prompt(
+        question=query,
+        analytics_context=analytics_context,
+        memory_messages=memory_messages,
+        project_instructions=project_instructions,
+    )
+
+    token_stream = stream_llm(prompt)
+
+    # Build citation-style chunks pointing to the source files
+    citation_chunks = [
+        {
+            "document_id": next(
+                (d["document_id"] for d in csv_documents if d["filename"] == fname), 0
+            ),
+            "filename": fname,
+            "section_name": "Analytics",
+            "page_number": 0,
+            "content": "Pre-computed analytics data",
+            "fused_score": 1.0,
+            "rerank_score": 1.0,
+        }
+        for fname, _ in valid
+    ]
+
+    async def _analytics_stream() -> AsyncIterator[str]:
+        async for token in token_stream:
+            yield token
+
+    return _analytics_stream(), citation_chunks, []

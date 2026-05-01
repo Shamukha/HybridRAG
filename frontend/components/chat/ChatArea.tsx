@@ -113,8 +113,8 @@ export default function ChatArea() {
       text,
       {
         onToken: (token) => appendToken(activeThreadId, asstId, token),
-        onDone: () => setStreaming(false),
-        onError: () => setStreaming(false),
+        onDone: () => { updateMessage(activeThreadId, asstId, { isStreaming: false }); setStreaming(false); },
+        onError: () => { updateMessage(activeThreadId, asstId, { isStreaming: false }); setStreaming(false); },
         onCitations: (citations) => updateMessage(activeThreadId, asstId, { citations }),
         onSuggestions: (suggestions) => updateMessage(activeThreadId, asstId, { suggestions }),
       },

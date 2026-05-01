@@ -72,7 +72,8 @@ export default function LoginCard() {
   const handleGoogle = async () => {
     setGoogleLoading(true);
     try {
-      const redirectUri = `${window.location.origin}/auth/callback`;
+      const redirectUri = process.env.NEXT_PUBLIC_GOOGLE_REDIRECT_URI
+        ?? `${window.location.origin}/auth/callback`;
       const { url } = await getGoogleAuthUrl(redirectUri);
       window.location.href = url;
     } catch {

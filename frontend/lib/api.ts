@@ -1,19 +1,29 @@
-import type { AdminUser, AnalyticsData, AuthTokens, Citation, Document, Thread, User } from "@/types";
+import type { AdminDocument, AdminMessage, AdminThread, AdminUser, AnalyticsData, AuthTokens, Citation, Document, Project, Thread, User } from "@/types";
 
 const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
 
 function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  // First try from auth store if it's already hydrated
+  if (globalThis.window === undefined) return null;
   try {
     const { useAuthStore } = require("@/store/auth");
     const storeToken = useAuthStore.getState().accessToken;
     if (storeToken) return storeToken;
-  } catch (e) {
-    // Fallback if store not initialized yet
+  } catch {
+    // store not yet initialised — fall through to localStorage
   }
-  // Fallback to localStorage
   return localStorage.getItem("access_token");
+}
+
+function clearAuth(): void {
+  try {
+    const { useAuthStore } = require("@/store/auth");
+    useAuthStore.getState().logout();
+  } catch {
+    if (globalThis.window !== undefined) {
+      localStorage.removeItem("access_token");
+      localStorage.removeItem("refresh_token");
+    }
+  }
 }
 
 async function request<T>(
@@ -37,24 +47,12 @@ async function request<T>(
   const res = await fetch(`${BASE}${path}`, { ...options, headers });
 
   if (!res.ok) {
-    // Handle 401 Unauthorized properly
     if (res.status === 401) {
-      // Clear invalid auth state
-      try {
-        const { useAuthStore } = require("@/store/auth");
-        useAuthStore.getState().logout();
-      } catch (e) {
-        if (typeof window !== "undefined") {
-          localStorage.removeItem("access_token");
-          localStorage.removeItem("refresh_token");
-        }
-      }
-      // Only redirect if we're on client side
-      if (typeof window !== "undefined" && !path.startsWith("/auth/")) {
-        window.location.href = "/login";
+      clearAuth();
+      if (globalThis.window !== undefined && !path.startsWith("/auth/")) {
+        globalThis.window.location.href = "/login";
       }
     }
-    
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail ?? "Request failed");
   }
@@ -105,16 +103,48 @@ export async function logout(refreshToken: string): Promise<void> {
   });
 }
 
+// ── Projects ───────────────────────────────────────────────────────────────────
+
+export async function getProjects(): Promise<Project[]> {
+  return request<Project[]>("/chat/projects");
+}
+
+export async function createProject(name: string, description?: string): Promise<Project> {
+  return request<Project>("/chat/projects", {
+    method: "POST",
+    body: JSON.stringify({ name, description }),
+  });
+}
+
+export async function updateProject(projectId: string, name?: string, description?: string, instructions?: string): Promise<Project> {
+  return request<Project>(`/chat/projects/${projectId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ name, description, instructions }),
+  });
+}
+
+export async function deleteProject(projectId: string): Promise<void> {
+  await request(`/chat/projects/${projectId}`, { method: "DELETE" });
+}
+
+export async function getProjectSummary(projectId: string): Promise<{ project_id: string; summary: string | null; summary_updated_at: string | null }> {
+  return request(`/chat/projects/${projectId}/summary`);
+}
+
+export async function regenerateProjectSummary(projectId: string): Promise<{ project_id: string; summary: string | null; summary_updated_at: string | null }> {
+  return request(`/chat/projects/${projectId}/summary/regenerate`, { method: "POST" });
+}
+
 // ── Threads ────────────────────────────────────────────────────────────────────
 
 export async function getThreads(): Promise<Thread[]> {
   return request<Thread[]>("/chat/threads");
 }
 
-export async function createThread(title?: string): Promise<Thread> {
+export async function createThread(title?: string, projectId?: string): Promise<Thread> {
   return request<Thread>("/chat/threads", {
     method: "POST",
-    body: JSON.stringify({ title: title ?? "New Chat" }),
+    body: JSON.stringify({ title: title ?? "New Chat", project_id: projectId ?? null }),
   });
 }
 
@@ -143,7 +173,6 @@ export interface StreamCallbacks {
   onSuggestions?: (suggestions: string[]) => void;
 }
 
-/** Returns true when the stream should stop. */
 function handleSseLine(line: string, cbs: StreamCallbacks): boolean {
   if (!line.startsWith("data: ")) return false;
   const raw = line.slice(6);
@@ -151,14 +180,13 @@ function handleSseLine(line: string, cbs: StreamCallbacks): boolean {
   if (!trimmed) return false;
   if (trimmed === "[DONE]") return true;
   if (trimmed.startsWith("[CITATIONS]:")) {
-    try { cbs.onCitations?.(JSON.parse(trimmed.slice(12))); } catch { /* ignore */ }
+    try { cbs.onCitations?.(JSON.parse(trimmed.slice(12))); } catch { /* non-fatal */ }
     return false;
   }
   if (trimmed.startsWith("[SUGGESTIONS]:")) {
-    try { cbs.onSuggestions?.(JSON.parse(trimmed.slice(14))); } catch { /* ignore */ }
+    try { cbs.onSuggestions?.(JSON.parse(trimmed.slice(14))); } catch { /* non-fatal */ }
     return false;
   }
-  // Tokens are JSON-encoded on the backend to preserve \n inside markdown.
   try { cbs.onToken(JSON.parse(raw)); } catch { cbs.onToken(raw); }
   return false;
 }
@@ -262,4 +290,16 @@ export async function assignUserRole(email: string, role: string): Promise<Admin
 
 export async function deactivateUser(userId: number): Promise<void> {
   await request(`/admin/users/${userId}`, { method: "DELETE" });
+}
+
+export async function getAdminUserThreads(userId: number): Promise<AdminThread[]> {
+  return request<AdminThread[]>(`/admin/users/${userId}/threads`);
+}
+
+export async function getAdminUserMessages(userId: number, threadId: string): Promise<AdminMessage[]> {
+  return request<AdminMessage[]>(`/admin/users/${userId}/threads/${threadId}/messages`);
+}
+
+export async function getAdminUserDocuments(userId: number): Promise<AdminDocument[]> {
+  return request<AdminDocument[]>(`/admin/users/${userId}/documents`);
 }

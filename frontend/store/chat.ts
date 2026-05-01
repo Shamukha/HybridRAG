@@ -1,10 +1,12 @@
 "use client";
 import { create } from "zustand";
-import type { Message, Thread } from "@/types";
+import type { Message, Project, Thread } from "@/types";
 
 interface ChatState {
   threads: Thread[];
+  projects: Project[];
   activeThreadId: string | null;
+  activeProjectId: string | null;
   messages: Record<string, Message[]>;
   isStreaming: boolean;
   setThreads: (threads: Thread[]) => void;
@@ -17,12 +19,19 @@ interface ChatState {
   updateMessage: (threadId: string, msgId: string, patch: Partial<Message>) => void;
   setStreaming: (v: boolean) => void;
   updateThreadTitle: (id: string, title: string) => void;
+  setProjects: (projects: Project[]) => void;
+  addProject: (project: Project) => void;
+  removeProject: (id: string) => void;
+  updateProject: (id: string, patch: Partial<Project>) => void;
+  setActiveProject: (id: string | null) => void;
   clearAll: () => void;
 }
 
 export const useChatStore = create<ChatState>()((set) => ({
   threads: [],
+  projects: [],
   activeThreadId: null,
+  activeProjectId: null,
   messages: {},
   isStreaming: false,
 
@@ -73,5 +82,27 @@ export const useChatStore = create<ChatState>()((set) => ({
       threads: s.threads.map((t) => (t.id === id ? { ...t, title } : t)),
     })),
 
-  clearAll: () => set({ threads: [], activeThreadId: null, messages: {}, isStreaming: false }),
+  setProjects: (projects) => set({ projects }),
+
+  addProject: (project) =>
+    set((s) => ({ projects: [project, ...s.projects] })),
+
+  removeProject: (id) =>
+    set((s) => ({
+      projects: s.projects.filter((p) => p.id !== id),
+      threads: s.threads.filter((t) => t.project_id !== id),
+      activeProjectId: s.activeProjectId === id ? null : s.activeProjectId,
+    })),
+
+  updateProject: (id, patch) =>
+    set((s) => ({
+      projects: s.projects.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+    })),
+
+  setActiveProject: (id) => set({ activeProjectId: id }),
+
+  clearAll: () => set({
+    threads: [], projects: [], activeThreadId: null, activeProjectId: null,
+    messages: {}, isStreaming: false,
+  }),
 }));

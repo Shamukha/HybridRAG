@@ -92,18 +92,24 @@ def optimize_context(query: str, chunks: list[dict]) -> list[dict]:
     used_tokens = _token_count(query)
 
     for chunk in diversified:
-        segment = _extract_relevant_segment(chunk["content"], query_words)
-        tokens = _token_count(segment)
+        # Use the FULL chunk content first — preserves depth and accuracy
+        full_content = chunk["content"]
+        full_tokens = _token_count(full_content)
 
-        if used_tokens + tokens > budget:
+        if used_tokens + full_tokens <= budget:
+            optimized.append({**chunk, "content": full_content})
+            used_tokens += full_tokens
+        else:
+            # Over budget: extract the most relevant sentence window
             remaining = budget - used_tokens
-            if remaining < 50:
+            if remaining < 80:
                 break
-            words = segment.split()
-            segment = " ".join(words[: remaining * 3 // 4])
-            tokens = _token_count(segment)
-
-        optimized.append({**chunk, "content": segment})
-        used_tokens += tokens
+            segment = _extract_relevant_segment(full_content, query_words)
+            seg_tokens = _token_count(segment)
+            if seg_tokens > remaining:
+                words = segment.split()
+                segment = " ".join(words[: remaining * 3 // 4])
+            optimized.append({**chunk, "content": segment})
+            break  # no more budget left after trimming
 
     return optimized

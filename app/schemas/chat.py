@@ -26,11 +26,13 @@ class ChatResponse(BaseModel):
 
 class CreateThreadRequest(BaseModel):
     title: str = "New Chat"
+    project_id: str | None = None
 
 
 class ThreadOut(BaseModel):
     id: str
     title: str
+    project_id: str | None = None
     summary: str | None = None
     summary_updated_at: datetime | None = None
     created_at: datetime
@@ -38,6 +40,37 @@ class ThreadOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class ProjectCreate(BaseModel):
+    name: str = "New Project"
+    description: str | None = None
+
+
+class ProjectUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    instructions: str | None = None
+
+
+class ProjectOut(BaseModel):
+    id: str
+    name: str
+    description: str | None = None
+    summary: str | None = None
+    summary_updated_at: datetime | None = None
+    instructions: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ProjectSummaryOut(BaseModel):
+    project_id: str
+    summary: str | None
+    summary_updated_at: datetime | None
 
 
 class MessageOut(BaseModel):

@@ -1,5 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
+from functools import partial
 
 from sqlalchemy import (
     JSON,
@@ -18,6 +19,7 @@ from app.db.base import Base
 
 _FK_USERS = "users.id"
 _CASCADE = "all, delete-orphan"
+_now = partial(datetime.now, timezone.utc)
 
 
 class Role(str, Enum):
@@ -37,10 +39,28 @@ class User(Base):
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     role: Mapped[Role] = mapped_column(SQLEnum(Role), default=Role.guest)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     documents: Mapped[list["Document"]] = relationship(back_populates="owner")
     threads: Mapped[list["Thread"]] = relationship(back_populates="user")
+    projects: Mapped[list["Project"]] = relationship(back_populates="user", cascade=_CASCADE)
+
+
+class Project(Base):
+    __tablename__ = "projects"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
+    name: Mapped[str] = mapped_column(String(255), default="New Project")
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    user: Mapped[User] = relationship(back_populates="projects")
+    threads: Mapped[list["Thread"]] = relationship(back_populates="project", cascade=_CASCADE)
 
 
 class Document(Base):
@@ -55,7 +75,7 @@ class Document(Base):
     allowed_roles: Mapped[list[str]] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(30), default="pending")
     celery_task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     owner: Mapped[User] = relationship(back_populates="documents")
     chunks: Mapped[list["DocumentChunk"]] = relationship(back_populates="document", cascade=_CASCADE)
@@ -73,7 +93,7 @@ class DocumentChunk(Base):
     page_number: Mapped[int] = mapped_column(Integer, default=0)
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
     milvus_id: Mapped[str] = mapped_column(String(120), unique=True, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     document: Mapped[Document] = relationship(back_populates="chunks")
 
@@ -83,14 +103,16 @@ class Thread(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"), index=True, nullable=True)
     title: Mapped[str] = mapped_column(String(255), default="New Chat")
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     summary_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     message_count: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     user: Mapped[User] = relationship(back_populates="threads")
+    project: Mapped["Project | None"] = relationship(back_populates="threads")
     messages: Mapped[list["Message"]] = relationship(back_populates="thread", cascade=_CASCADE)
     documents: Mapped[list["ThreadDocument"]] = relationship(back_populates="thread", cascade=_CASCADE)
 
@@ -102,7 +124,7 @@ class ThreadDocument(Base):
     thread_id: Mapped[str] = mapped_column(ForeignKey("threads.id"), index=True)
     document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     thread: Mapped[Thread] = relationship(back_populates="documents")
     document: Mapped[Document] = relationship(back_populates="thread_links")
@@ -118,7 +140,7 @@ class Message(Base):
     content: Mapped[str] = mapped_column(Text)
     citations_json: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     attachments_json: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     thread: Mapped[Thread] = relationship(back_populates="messages")
 
@@ -131,7 +153,7 @@ class MessageFeedback(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
     rating: Mapped[int] = mapped_column(Integer)
     comment: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
     message: Mapped["Message"] = relationship()
 
@@ -144,7 +166,7 @@ class RefreshToken(Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
 class QueryLog(Base):
@@ -161,4 +183,4 @@ class QueryLog(Base):
     retrieval_count: Mapped[int] = mapped_column(Integer, default=0)
     cache_hit: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[str | None] = mapped_column(String(800), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)

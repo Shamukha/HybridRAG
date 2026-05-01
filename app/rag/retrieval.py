@@ -27,19 +27,26 @@ def hybrid_retrieve(
     user_role: str,
     candidate_k: int | None = None,
     thread_doc_ids: list[int] | None = None,
+    thread_id: str = "",
 ) -> list[dict]:
     settings = get_settings()
     candidate_k = candidate_k or settings.retrieval_candidate_k
     doc_ids = thread_doc_ids or []
 
-    # Level-2 cache: skip ANN + BM25 if we've seen this query recently
-    cached = get_retrieval_cache(query, user_id, user_role, doc_ids)
+    # Strict thread isolation:
+    # if the caller explicitly scoped retrieval to this thread and the thread has
+    # zero linked docs, do NOT search globally across user-accessible documents.
+    if thread_doc_ids is not None and len(thread_doc_ids) == 0:
+        return []
+
+    # Level-2 cache: per-thread — two threads with the same query never share results
+    cached = get_retrieval_cache(query, user_id, user_role, doc_ids, thread_id)
     if cached is not None:
         return cached
 
     store = MilvusVectorStore()
 
-    # Stage 1: RBAC pre-filter + ANN vector search (dense)
+    # Stage 1: RBAC pre-filter + ANN vector search scoped to this thread's documents
     dense_hits = store.search(
         query_vector=query_embedding,
         limit=candidate_k,
@@ -63,14 +70,20 @@ def hybrid_retrieve(
         sparse_score = kw_norm[idx] if idx < len(kw_norm) else 0.0
         hit["fused_score"] = round(0.7 * dense_score + 0.3 * sparse_score, 6)
 
-    # Stage 4: Post-filter — drop very low confidence
-    filtered = [h for h in dense_hits if h["fused_score"] > 0.05]
-    filtered.sort(key=lambda x: x["fused_score"], reverse=True)
-    result = filtered[:candidate_k]
+    # Stage 4: For thread-scoped retrieval (user's own documents), skip the pre-filter
+    # entirely and let the cross-encoder reranker decide relevance. Follow-up questions
+    # frequently have low cosine similarity with document text even when the reranker
+    # would correctly score them highly, so the fused_score gate causes false negatives.
+    # For global (unconstrained) searches, keep the quality gate to avoid noise.
+    if thread_doc_ids:
+        result = sorted(dense_hits, key=lambda x: x["fused_score"], reverse=True)[:candidate_k]
+    else:
+        filtered = [h for h in dense_hits if h["fused_score"] >= 0.12]
+        filtered.sort(key=lambda x: x["fused_score"], reverse=True)
+        result = filtered[:candidate_k]
 
-    # Store in Level-2 cache for subsequent identical queries
     try:
-        set_retrieval_cache(query, user_id, user_role, doc_ids, result)
+        set_retrieval_cache(query, user_id, user_role, doc_ids, result, thread_id)
     except Exception:
         pass
 
