@@ -245,6 +245,53 @@ def _should_use_analytics(intent: Intent, csv_docs: list, has_attachment: bool) 
     return bool(csv_docs) and has_attachment and intent not in (Intent.CASUAL,)
 
 
+async def _route_pipeline(
+    question: str,
+    user_id: int,
+    user_role: str,
+    thread_id: str,
+    analytics_docs: list[dict] | None,
+    has_url_cache: bool,
+    retrieval_doc_ids: list[int] | None,
+    effective_memory: list[dict],
+    project_instructions: str | None,
+    pending_doc_count: int,
+    thread_docs_meta: list[dict],
+    has_attachment: bool,
+    pre_embedding: tuple[str, list[float]] | None,
+) -> tuple[AsyncIterator[str], list[dict]]:
+    """Route the query to analytics, map-reduce, or standard RAG pipeline."""
+    if analytics_docs:
+        stream, chunks, _ = await run_analytics_pipeline(
+            query=question,
+            thread_id=thread_id,
+            csv_documents=analytics_docs,
+            memory_messages=effective_memory,
+            project_instructions=project_instructions,
+        )
+        return stream, chunks
+
+    if has_url_cache and _COMPREHENSIVE_RE.search(question):
+        stream, chunks = await _run_map_reduce(thread_id, question, project_instructions)
+        return stream, chunks
+
+    stream, chunks, _ = await run_rag_pipeline(
+        query=question,
+        user_id=user_id,
+        user_role=user_role,
+        thread_id=thread_id,
+        thread_doc_ids=retrieval_doc_ids,
+        memory_messages=effective_memory,
+        project_instructions=project_instructions,
+        pending_doc_count=pending_doc_count,
+        thread_docs_meta=thread_docs_meta,
+        has_attachment=has_attachment,
+        has_url_cache=has_url_cache,
+        pre_embedding=pre_embedding,
+    )
+    return stream, chunks
+
+
 async def answer_question_stream(
     session: AsyncSession,
     user_id: int,
@@ -255,8 +302,13 @@ async def answer_question_stream(
 ) -> tuple[AsyncIterator[str], list[Citation]]:
     start = time.perf_counter()
 
+    # Start query enhancement immediately — HyPE/HyDE NVIDIA calls overlap with DB I/O
+    # so they add zero wall-clock latency for the common follow-up case.
+    from app.rag.query_enhancer import enhance_query as _enhance_query
+    _enhance_task = asyncio.create_task(_enhance_query(question))
+
     # Memory: strictly scoped to this thread only
-    recent = await message_repo.list_by_thread(session, thread_id, limit=8)
+    recent = await message_repo.list_by_thread(session, thread_id, limit=12)
     memory = [{"role": m.role, "content": m.content} for m in recent]
 
     # Load thread docs and briefly wait for newly attached files to finish indexing.
@@ -307,31 +359,29 @@ async def answer_question_stream(
     if _should_use_analytics(intent, csv_docs, has_attachment):
         intent = Intent.ANALYTICS
 
-    if intent == Intent.ANALYTICS and csv_docs:
-        token_stream, chunks, _ = await run_analytics_pipeline(
-            query=question,
-            thread_id=thread_id,
-            csv_documents=csv_docs,
-            memory_messages=effective_memory,
-            project_instructions=project_instructions,
-        )
-    elif has_url_cache and _COMPREHENSIVE_RE.search(question):
-        # User asked for full coverage of a URL page → map-reduce all cached chunks.
-        token_stream, chunks = await _run_map_reduce(thread_id, question, project_instructions)
-    else:
-        token_stream, chunks, _ = await run_rag_pipeline(
-            query=question,
-            user_id=user_id,
-            user_role=user_role,
-            thread_id=thread_id,
-            thread_doc_ids=retrieval_doc_ids,
-            memory_messages=effective_memory,
-            project_instructions=project_instructions,
-            pending_doc_count=pending_doc_count,
-            thread_docs_meta=thread_docs_meta,
-            has_attachment=has_attachment,
-            has_url_cache=has_url_cache,
-        )
+    # Collect pre-computed embedding (overlapped with DB I/O above; usually already done)
+    pre_embedding: tuple[str, list[float]] | None = None
+    try:
+        pre_embedding = await _enhance_task
+    except Exception:
+        pass
+
+    analytics_docs = csv_docs if (intent == Intent.ANALYTICS and csv_docs) else None
+    token_stream, chunks = await _route_pipeline(
+        question=question,
+        user_id=user_id,
+        user_role=user_role,
+        thread_id=thread_id,
+        analytics_docs=analytics_docs,
+        has_url_cache=has_url_cache,
+        retrieval_doc_ids=retrieval_doc_ids,
+        effective_memory=effective_memory,
+        project_instructions=project_instructions,
+        pending_doc_count=pending_doc_count,
+        thread_docs_meta=thread_docs_meta,
+        has_attachment=has_attachment,
+        pre_embedding=pre_embedding,
+    )
 
     citations = _build_citations(chunks, query=question)
 

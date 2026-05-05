@@ -222,6 +222,7 @@ async def run_rag_pipeline(
     thread_docs_meta: list[dict] | None = None,
     has_attachment: bool = False,
     has_url_cache: bool = False,
+    pre_embedding: tuple[str, list[float]] | None = None,
 ) -> tuple[AsyncIterator[str], list[dict], list[str]]:
     """
     Full RAG pipeline with strict per-thread isolation.
@@ -262,6 +263,7 @@ async def run_rag_pipeline(
         thread_docs_meta=thread_docs_meta,
         has_attachment=has_attachment,
         has_url_cache=has_url_cache,
+        pre_embedding=pre_embedding,
     )
 
     return _build_rag_response(
@@ -307,6 +309,7 @@ async def _run_retrieval_pipeline(
     thread_docs_meta: list[dict] | None,
     has_attachment: bool,
     has_url_cache: bool = False,
+    pre_embedding: tuple[str, list[float]] | None = None,
 ) -> list[dict]:
     """Run query-enhance → file-select → retrieve → rerank → optimize. Returns final chunks."""
     pipeline: RunnableSequence = (
@@ -317,7 +320,7 @@ async def _run_retrieval_pipeline(
         | RunnableLambda(_optimize_step)
     )
     retrieval_query = _build_retrieval_query(query, memory_messages)
-    state = {
+    state: dict = {
         "query": query,
         "retrieval_query": retrieval_query,
         "user_id": user_id,
@@ -329,6 +332,10 @@ async def _run_retrieval_pipeline(
         "has_attachment": has_attachment,
         "has_url_cache": has_url_cache,
     }
+    # Inject pre-computed embedding so _query_enhance_step skips the LLM calls
+    if pre_embedding is not None:
+        state["rewritten_query"] = pre_embedding[0]
+        state["query_embedding"] = pre_embedding[1]
     result = await pipeline.ainvoke(state)
     return result.get("chunks", [])
 
@@ -413,6 +420,11 @@ def _build_rag_response(
 # ── Pipeline step implementations ─────────────────────────────────────────────
 
 async def _query_enhance_step(state: dict) -> dict:
+    # Skip if embedding was pre-computed in rag_service (overlapped with DB I/O)
+    if state.get("query_embedding") is not None:
+        if not state.get("rewritten_query"):
+            return {**state, "rewritten_query": state["query"]}
+        return state
     rewritten, embedding = await enhance_query(state.get("retrieval_query") or state["query"])
     logger.info("[QUERY] thread=%s original=%r rewritten=%r",
                 state["thread_id"], state["query"], rewritten)

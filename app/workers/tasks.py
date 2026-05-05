@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 
 from app.workers.celery_worker import celery_app
@@ -38,6 +39,37 @@ def ingest_document(
     except Exception as exc:
         logger.exception("Ingestion failed for document %s", document_id)
         raise self.retry(exc=exc)
+
+
+async def _extract_keywords(chunks) -> list[str]:
+    """
+    Extract 20-30 keywords/keyphrases from a representative document sample.
+    Samples evenly across all chunks so large documents get full coverage.
+    Runs concurrently with the Milvus upsert — adds zero wall-clock time.
+    """
+    from app.services.llm_service import call_llm
+
+    # Sample up to 8 chunks spread evenly across the document
+    if len(chunks) <= 8:
+        sampled = chunks
+    else:
+        step = len(chunks) // 8
+        sampled = [chunks[i] for i in range(0, len(chunks), step)][:8]
+
+    sample_text = "\n\n".join(c.text[:600] for c in sampled).strip()[:4000]
+    prompt = (
+        "Extract 20-30 important keywords and keyphrases from the document excerpt below.\n"
+        "Include: topic terms, named entities (people, places, organisations), technical terms, "
+        "key concepts, domain-specific nouns, and important 2-3 word phrases.\n"
+        "Output ONLY a comma-separated list. No numbering, no explanations.\n\n"
+        f"Document:\n{sample_text}\n\nKeywords:"
+    )
+    try:
+        raw = await call_llm(prompt)
+        keywords = [t.strip().lower() for t in re.split(r"[,\n]", raw) if t.strip()]
+        return keywords[:30]
+    except Exception:
+        return []
 
 
 async def _ingest_async(
@@ -99,8 +131,8 @@ async def _ingest_async(
                 await session.commit()
                 return {"document_id": document_id, "status": "failed", "reason": "no_chunks"}
 
-            # Embed (batched — batch size from settings)
-            vectors = embed_texts([c.text for c in chunks])
+            # Embed in a thread so the event loop stays responsive
+            vectors = await asyncio.to_thread(embed_texts, [c.text for c in chunks])
 
             payloads = [
                 {
@@ -115,7 +147,14 @@ async def _ingest_async(
                 for c in chunks
             ]
 
-            milvus_ids = MilvusVectorStore().upsert(vectors, payloads)
+            # Run Milvus upsert and keyword extraction concurrently.
+            # Keyword extraction is an LLM call (~2-5s); Milvus upsert is IO-bound (~0.5-2s).
+            # Overlapping them means keyword extraction is free in wall-clock time.
+            store = MilvusVectorStore()
+            milvus_ids, keywords = await asyncio.gather(
+                asyncio.to_thread(store.upsert, vectors, payloads),
+                _extract_keywords(chunks),
+            )
 
             for idx, (chunk, milvus_id) in enumerate(zip(chunks, milvus_ids)):
                 session.add(DocumentChunk(
@@ -130,8 +169,7 @@ async def _ingest_async(
 
             elapsed = round((time.perf_counter() - start) * 1000, 2)
 
-            # Build a brief semantic summary from the first few chunks so the
-            # file selector can match queries to the right file via cosine similarity.
+            # Brief summary from first few chunks for semantic file selection
             summary_text = " ".join(c.text[:200] for c in chunks[:3]).strip()[:500]
 
             doc.status = "ready"
@@ -142,30 +180,16 @@ async def _ingest_async(
                 "page_count": len(pages) if is_pdf else None,
                 "document_type": "data" if is_data else "document",
                 "summary": summary_text,
+                "keywords": keywords,  # pre-extracted for document-level BM25 routing
             }
             await session.commit()
+            logger.info(
+                "[INGEST] doc=%s chunks=%d keywords=%d elapsed_ms=%.0f",
+                document_id, len(chunks), len(keywords), elapsed,
+            )
             return {"document_id": document_id, "chunk_count": len(chunks), "status": "ready"}
 
         except Exception:
             doc.status = "failed"
             await session.commit()
             raise
-
-
-async def _auto_tag(chunks) -> list[str]:
-    """Extract up to 6 topic tags from the first few chunks using the LLM."""
-    import re
-    from app.services.llm_service import call_llm
-
-    sample = "\n\n".join(c.text[:400] for c in chunks)
-    prompt = (
-        "Extract exactly 5-6 short topic tags (1-3 words each) from the text below. "
-        "Output only a comma-separated list of tags, nothing else.\n\n"
-        f"Text:\n{sample}\n\nTags:"
-    )
-    try:
-        raw = await call_llm(prompt)
-        tags = [t.strip().lower() for t in re.split(r"[,\n]", raw) if t.strip()]
-        return tags[:6]
-    except Exception:
-        return []

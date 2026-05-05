@@ -11,7 +11,7 @@ from app.rag.embeddings import embed_query
 logger = logging.getLogger(__name__)
 
 _COMPLEX_SIGNALS = ("why", "how", "explain", "compare", "difference", "analyze", "describe")
-_HYDE_TIMEOUT_S = 2.5
+_HYDE_TIMEOUT_S = 1.5
 
 
 async def _call_llm_quick(prompt: str, max_tokens: int = 80) -> str:
