@@ -8,14 +8,13 @@ export default function AdminPage() {
   const router = useRouter();
   const { accessToken, user } = useAuthStore();
 
-  const isAllowed = user?.role === "admin" || user?.role === "manager";
-
   useEffect(() => {
     if (!accessToken) router.replace("/login");
-    else if (user && !isAllowed) router.replace("/chat");
-  }, [accessToken, user, isAllowed, router]);
+    else if (user?.role === "manager") router.replace("/manager");
+    else if (user?.role !== "admin") router.replace("/chat");
+  }, [accessToken, user, router]);
 
-  if (!user || !isAllowed) return null;
+  if (user?.role !== "admin") return null;
 
   return (
     <div className="min-h-screen bg-surface">

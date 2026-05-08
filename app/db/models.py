@@ -18,6 +18,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 _FK_USERS = "users.id"
+_FK_TEAMS = "teams.id"
+_FK_DOCUMENTS = "documents.id"
 _CASCADE = "all, delete-orphan"
 _now = partial(datetime.now, timezone.utc)
 
@@ -86,7 +88,7 @@ class DocumentChunk(Base):
     __tablename__ = "document_chunks"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), index=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey(_FK_DOCUMENTS), index=True)
     chunk_index: Mapped[int] = mapped_column(Integer)
     content: Mapped[str] = mapped_column(Text)
     section_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -104,6 +106,7 @@ class Thread(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
     project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"), index=True, nullable=True)
+    team_id: Mapped[str | None] = mapped_column(ForeignKey(_FK_TEAMS), index=True, nullable=True)
     title: Mapped[str] = mapped_column(String(255), default="New Chat")
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     summary_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -122,7 +125,7 @@ class ThreadDocument(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     thread_id: Mapped[str] = mapped_column(ForeignKey("threads.id"), index=True)
-    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), index=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey(_FK_DOCUMENTS), index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
@@ -167,6 +170,59 @@ class RefreshToken(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class Team(Base):
+    __tablename__ = "teams"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, index=True)
+    name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    manager_id: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
+
+    members: Mapped[list["TeamMember"]] = relationship(back_populates="team", cascade=_CASCADE)
+    documents: Mapped[list["TeamDocument"]] = relationship(back_populates="team", cascade=_CASCADE)
+    restrictions: Mapped[list["TeamRestriction"]] = relationship(back_populates="team", cascade=_CASCADE)
+
+
+class TeamMember(Base):
+    __tablename__ = "team_members"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    team_id: Mapped[str] = mapped_column(ForeignKey(_FK_TEAMS, ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
+    role: Mapped[str] = mapped_column(String(50), default="viewer")
+    joined_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    team: Mapped[Team] = relationship(back_populates="members")
+
+
+class TeamDocument(Base):
+    __tablename__ = "team_documents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    team_id: Mapped[str] = mapped_column(ForeignKey(_FK_TEAMS, ondelete="CASCADE"), index=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey(_FK_DOCUMENTS, ondelete="CASCADE"), index=True)
+    uploaded_by: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    is_restricted: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    team: Mapped[Team] = relationship(back_populates="documents")
+
+
+class TeamRestriction(Base):
+    """A specific user is BLOCKED from retrieving from a specific team document."""
+    __tablename__ = "team_restrictions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    team_id: Mapped[str] = mapped_column(ForeignKey(_FK_TEAMS, ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey(_FK_USERS), index=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey(_FK_DOCUMENTS, ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+    team: Mapped[Team] = relationship(back_populates="restrictions")
 
 
 class QueryLog(Base):

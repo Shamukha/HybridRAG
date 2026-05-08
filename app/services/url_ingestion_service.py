@@ -42,7 +42,10 @@ async def ingest_url(thread_id: str, url: str) -> bool:
     """
     Fetch the URL, embed every chunk, and cache all of them in Redis.
     Returns True on success, False if the page produced no usable text.
+    embed_texts is CPU-bound (sentence-transformers); run in a thread to
+    avoid blocking the asyncio event loop during ingestion.
     """
+    import asyncio
     from app.services.orchestration_service import _fetch_url_chunks  # reuse existing fetcher
     from app.rag.embeddings import embed_texts
 
@@ -52,7 +55,8 @@ async def ingest_url(thread_id: str, url: str) -> bool:
         return False
 
     texts = [c["content"] for c in raw_chunks]
-    embeddings = embed_texts(texts)
+    logger.info("[URL_INGEST] thread=%s embedding %d chunks for %s", thread_id, len(texts), url)
+    embeddings = await asyncio.to_thread(embed_texts, texts)
 
     enriched = [
         {**chunk, "embedding": emb, "source_url": url}

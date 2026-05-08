@@ -43,6 +43,7 @@ export interface Thread {
   id: string;
   title: string;
   project_id?: string | null;
+  team_id?: string | null;
   summary?: string | null;
   created_at: string;
   updated_at: string;
@@ -141,6 +142,16 @@ export interface AdminUser {
   role: Role;
   is_active: boolean;
   created_at: string;
+}
+
+export interface Team {
+  id: string;
+  name: string;
+  description: string | null;
+  manager_id: number;
+  created_at: string;
+  member_count: number;
+  document_count: number;
 }
 
 export interface Document {

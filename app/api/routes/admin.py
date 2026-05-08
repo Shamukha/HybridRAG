@@ -246,3 +246,26 @@ async def get_user_documents_route(user_id: int, db: _DB, _: _MANAGER):
         }
         for d in rows
     ]
+
+
+@router.get("/health")
+async def health_check_route(db: _DB, _: _ADMIN):
+    """System health check (admin only)."""
+    from app.services.health_service import check_db, check_milvus, check_minio, check_redis
+
+    db_ok = await check_db(db)
+    redis_ok = check_redis()
+    minio_ok = check_minio()
+    milvus_status = check_milvus()
+
+    overall_healthy = db_ok and redis_ok and minio_ok and milvus_status.get("healthy", False)
+
+    return {
+        "healthy": overall_healthy,
+        "components": {
+            "database": db_ok,
+            "redis": redis_ok,
+            "minio": minio_ok,
+            "milvus": milvus_status,
+        },
+    }

@@ -30,6 +30,7 @@ async def _prewarm_models() -> None:
     """Load embedding + reranker models in the background so the first query isn't 5–10 s slow."""
     from app.rag.embeddings import _get_model
     from app.rag.reranker import _get_reranker
+    from app.rag.vector_store import prewarm as _prewarm_milvus
 
     loop = asyncio.get_event_loop()
     try:
@@ -38,6 +39,14 @@ async def _prewarm_models() -> None:
         logger.info("Models pre-warmed and ready")
     except Exception as exc:
         logger.warning("Model pre-warm failed: %s", exc)
+
+    # Eagerly load Milvus collection so the 30s recovery wait happens once at
+    # startup — not on the first user request.
+    try:
+        await loop.run_in_executor(None, _prewarm_milvus)
+        logger.info("Milvus pre-warmed and ready")
+    except Exception as exc:
+        logger.warning("Milvus pre-warm failed: %s", exc)
 
 
 _background_tasks: set[asyncio.Task] = set()

@@ -1,4 +1,4 @@
-import type { AdminDocument, AdminMessage, AdminThread, AdminUser, AnalyticsData, AuthTokens, Citation, Document, Project, Thread, User } from "@/types";
+import type { AdminDocument, AdminMessage, AdminThread, AdminUser, AnalyticsData, AuthTokens, Citation, Document, Project, Team, Thread, User } from "@/types";
 
 const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
 
@@ -49,9 +49,9 @@ async function request<T>(
   if (!res.ok) {
     if (res.status === 401) {
       clearAuth();
-      if (globalThis.window !== undefined && !path.startsWith("/auth/")) {
-        globalThis.window.location.href = "/login";
-      }
+      // Don't hard-redirect here — clearing the store causes page-level
+      // useEffect guards to pick up the missing token and do a soft
+      // router.replace("/login"), which avoids aborting sibling requests.
     }
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail ?? "Request failed");
@@ -302,4 +302,108 @@ export async function getAdminUserMessages(userId: number, threadId: string): Pr
 
 export async function getAdminUserDocuments(userId: number): Promise<AdminDocument[]> {
   return request<AdminDocument[]>(`/admin/users/${userId}/documents`);
+}
+
+// ── Teams ──────────────────────────────────────────────────────────────────────
+
+// Re-export so existing imports from "@/lib/api" continue to work
+export type { Team };
+
+export interface TeamMember {
+  user_id: number;
+  email: string;
+  full_name: string | null;
+  added_at: string;
+}
+
+export interface TeamDocument {
+  document_id: number;
+  filename: string;
+  status: string;
+  added_at: string;
+  restricted: boolean;
+}
+
+export interface TeamDetail extends Team {
+  members: TeamMember[];
+  documents: TeamDocument[];
+}
+
+export interface MyAccess {
+  own_documents: TeamDocument[];
+  team_documents: TeamDocument[];
+}
+
+export async function listTeams(): Promise<Team[]> {
+  return request<Team[]>("/teams");
+}
+
+export async function createTeam(name: string, description?: string): Promise<Team> {
+  return request<Team>("/teams", {
+    method: "POST",
+    body: JSON.stringify({ name, description }),
+  });
+}
+
+export async function getTeam(teamId: string): Promise<TeamDetail> {
+  return request<TeamDetail>(`/teams/${teamId}`);
+}
+
+export async function addTeamMember(teamId: string, email: string): Promise<TeamMember> {
+  return request<TeamMember>(`/teams/${teamId}/members`, {
+    method: "POST",
+    body: JSON.stringify({ email }),
+  });
+}
+
+export async function removeTeamMember(teamId: string, userId: number): Promise<void> {
+  return request<void>(`/teams/${teamId}/members/${userId}`, { method: "DELETE" });
+}
+
+export async function uploadTeamDocument(teamId: string, file: File): Promise<TeamDocument> {
+  const fd = new FormData();
+  fd.append("file", file);
+  return request<TeamDocument>(`/teams/${teamId}/documents/upload`, {
+    method: "POST",
+    body: fd,
+  });
+}
+
+export async function removeTeamDocument(teamId: string, docId: number): Promise<void> {
+  return request<void>(`/teams/${teamId}/documents/${docId}`, { method: "DELETE" });
+}
+
+export async function addTeamRestriction(teamId: string, userId: number, documentId: number): Promise<void> {
+  await request<unknown>(`/teams/${teamId}/restrictions`, {
+    method: "POST",
+    body: JSON.stringify({ user_id: userId, document_id: documentId }),
+  });
+}
+
+export async function removeTeamRestriction(teamId: string, userId: number, documentId: number): Promise<void> {
+  await request<unknown>(`/teams/${teamId}/restrictions`, {
+    method: "DELETE",
+    body: JSON.stringify({ user_id: userId, document_id: documentId }),
+  });
+}
+
+export async function createTeamThread(teamId: string): Promise<Thread> {
+  return request<Thread>(`/teams/${teamId}/threads`, { method: "POST" });
+}
+
+export async function listTeamThreads(teamId: string): Promise<Thread[]> {
+  return request<Thread[]>(`/teams/${teamId}/threads`);
+}
+
+export interface RestrictionEntry {
+  user_id: number;
+  document_id: number;
+}
+
+export async function getTeamRestrictions(teamId: string): Promise<RestrictionEntry[]> {
+  return request<RestrictionEntry[]>(`/teams/${teamId}/restrictions`);
+}
+
+export async function getMyAccess(): Promise<MyAccess> {
+  return request<MyAccess>("/teams/me/access");
 }

@@ -61,6 +61,7 @@ export default function ChatArea() {
         }));
         setMessages(activeThreadId, mapped);
       })
+      .catch(() => { /* auth cleared by api.ts; page guard will redirect */ })
       .finally(() => setLoadingHistory(false));
   }, [activeThreadId, messages, setMessages]);
 

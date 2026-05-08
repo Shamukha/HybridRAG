@@ -33,6 +33,7 @@ class ThreadOut(BaseModel):
     id: str
     title: str
     project_id: str | None = None
+    team_id: str | None = None
     summary: str | None = None
     summary_updated_at: datetime | None = None
     created_at: datetime

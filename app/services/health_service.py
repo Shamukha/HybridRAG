@@ -29,11 +29,10 @@ def check_minio() -> bool:
         return False
 
 
-def check_milvus() -> bool:
+def check_milvus() -> dict:
     try:
         from app.rag.vector_store import MilvusVectorStore
         store = MilvusVectorStore()
-        _ = store.col
-        return True
-    except Exception:
-        return False
+        return store.health_check()
+    except Exception as exc:
+        return {"error": str(exc), "healthy": False}

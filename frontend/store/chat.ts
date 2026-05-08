@@ -1,10 +1,11 @@
 "use client";
 import { create } from "zustand";
-import type { Message, Project, Thread } from "@/types";
+import type { Message, Project, Team, Thread } from "@/types";
 
 interface ChatState {
   threads: Thread[];
   projects: Project[];
+  teams: Team[];
   activeThreadId: string | null;
   activeProjectId: string | null;
   messages: Record<string, Message[]>;
@@ -24,12 +25,16 @@ interface ChatState {
   removeProject: (id: string) => void;
   updateProject: (id: string, patch: Partial<Project>) => void;
   setActiveProject: (id: string | null) => void;
+  setTeams: (teams: Team[]) => void;
+  addTeam: (team: Team) => void;
+  updateTeam: (id: string, patch: Partial<Team>) => void;
   clearAll: () => void;
 }
 
 export const useChatStore = create<ChatState>()((set) => ({
   threads: [],
   projects: [],
+  teams: [],
   activeThreadId: null,
   activeProjectId: null,
   messages: {},
@@ -101,8 +106,18 @@ export const useChatStore = create<ChatState>()((set) => ({
 
   setActiveProject: (id) => set({ activeProjectId: id }),
 
+  setTeams: (teams) => set({ teams }),
+
+  addTeam: (team) =>
+    set((s) => ({ teams: [team, ...s.teams] })),
+
+  updateTeam: (id, patch) =>
+    set((s) => ({
+      teams: s.teams.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+    })),
+
   clearAll: () => set({
-    threads: [], projects: [], activeThreadId: null, activeProjectId: null,
+    threads: [], projects: [], teams: [], activeThreadId: null, activeProjectId: null,
     messages: {}, isStreaming: false,
   }),
 }));

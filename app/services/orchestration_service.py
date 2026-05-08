@@ -32,6 +32,7 @@ _DOC_NO_MATCH_BANNER = (
 logger = logging.getLogger(__name__)
 
 _URL_RE = re.compile(r"https?://[^\s]+", re.I)
+_URL_ONLY_RE = re.compile(r"^\s*https?://[^\s]+\s*$", re.I)  # message IS a bare URL
 _MULTI_NL = re.compile(r"\n{3,}")
 _REFERENTIAL_RE = re.compile(
     r"\b(it|this|that|them|those|these|uploaded file|the file|the document|above)\b", re.I
@@ -222,6 +223,7 @@ async def run_rag_pipeline(
     thread_docs_meta: list[dict] | None = None,
     has_attachment: bool = False,
     has_url_cache: bool = False,
+    is_url_only: bool = False,
     pre_embedding: tuple[str, list[float]] | None = None,
 ) -> tuple[AsyncIterator[str], list[dict], list[str]]:
     """
@@ -263,6 +265,7 @@ async def run_rag_pipeline(
         thread_docs_meta=thread_docs_meta,
         has_attachment=has_attachment,
         has_url_cache=has_url_cache,
+        is_url_only=is_url_only,
         pre_embedding=pre_embedding,
     )
 
@@ -309,6 +312,7 @@ async def _run_retrieval_pipeline(
     thread_docs_meta: list[dict] | None,
     has_attachment: bool,
     has_url_cache: bool = False,
+    is_url_only: bool = False,
     pre_embedding: tuple[str, list[float]] | None = None,
 ) -> list[dict]:
     """Run query-enhance → file-select → retrieve → rerank → optimize. Returns final chunks."""
@@ -331,6 +335,7 @@ async def _run_retrieval_pipeline(
         "thread_docs_meta": thread_docs_meta or [],
         "has_attachment": has_attachment,
         "has_url_cache": has_url_cache,
+        "is_url_only": is_url_only,
     }
     # Inject pre-computed embedding so _query_enhance_step skips the LLM calls
     if pre_embedding is not None:
@@ -434,12 +439,18 @@ async def _query_enhance_step(state: dict) -> dict:
 def _file_select_step(state: dict) -> dict:
     """
     Narrow thread_doc_ids to the file(s) that best match this query.
-    Skipped when the user just uploaded a file (already scoped) or there is ≤1 doc.
+    Skipped when:
+      - User just uploaded a file (already scoped).
+      - Thread has ≤1 doc.
+      - Query is a bare URL (user wants URL content, not uploaded-doc matching).
     """
     doc_ids: list[int] = state.get("thread_doc_ids") or []
     docs_meta: list[dict] = state.get("thread_docs_meta") or []
+    is_url_only: bool = state.get("is_url_only", False)
 
-    if state.get("has_attachment") or len(doc_ids) <= 1:
+    if state.get("has_attachment") or len(doc_ids) <= 1 or is_url_only:
+        if is_url_only:
+            logger.info("[FILE_SELECT:SKIP] url_only → skipping file selection, using URL cache only")
         return state
 
     from app.rag.file_selector import select_retrieval_files
@@ -457,37 +468,69 @@ def _file_select_step(state: dict) -> dict:
 
 
 def _retrieve_step(state: dict) -> dict:
-    # ── Milvus retrieval (indexed files) ──────────────────────────────────────
-    try:
-        milvus_candidates = hybrid_retrieve(
-            query=state["rewritten_query"],
-            query_embedding=state["query_embedding"],
-            user_id=state["user_id"],
-            user_role=state["user_role"],
-            thread_doc_ids=state.get("thread_doc_ids"),
-            thread_id=state.get("thread_id", ""),
-        )
-    except Exception:
-        milvus_candidates = []
+    thread_id = state.get("thread_id", "")
+    has_url_cache = state.get("has_url_cache", False)
+    is_url_only: bool = state.get("is_url_only", False)
+
+    logger.info(
+        "[RETRIEVAL:START] thread=%s query=%r url_cache=%s url_only=%s doc_ids=%s",
+        thread_id, state["query"][:80], has_url_cache, is_url_only,
+        state.get("thread_doc_ids"),
+    )
 
     # ── URL cache retrieval (live web content) ────────────────────────────────
     url_candidates: list[dict] = []
-    if state.get("has_url_cache"):
-        from app.core.config import get_settings
-        from app.services.url_ingestion_service import search_url_chunks
-        url_candidates = search_url_chunks(
-            thread_id=state["thread_id"],
-            query_embedding=state["query_embedding"],
-            top_k=get_settings().retrieval_top_k,
-        )
+    if has_url_cache:
+        try:
+            from app.core.config import get_settings
+            from app.services.url_ingestion_service import search_url_chunks
+            url_candidates = search_url_chunks(
+                thread_id=thread_id,
+                query_embedding=state["query_embedding"],
+                top_k=get_settings().retrieval_top_k,
+            )
+            logger.info("[RETRIEVAL:URL:SUCCESS] thread=%s chunks=%d", thread_id, len(url_candidates))
+        except Exception as exc:
+            logger.error(
+                "[RETRIEVAL:URL:ERROR] thread=%s failed: %s (type: %s)",
+                thread_id, exc, type(exc).__name__, exc_info=True
+            )
+            url_candidates = []
+
+    # ── Milvus retrieval (indexed files) ──────────────────────────────────────
+    # Skip Milvus when query originated from a bare URL — user wants that page's
+    # content only, not from unrelated uploaded documents in the thread.
+    milvus_candidates: list[dict] = []
+    if not is_url_only:
+        try:
+            logger.debug("[RETRIEVAL:MILVUS:CALL] thread=%s calling hybrid_retrieve", thread_id)
+            milvus_candidates = hybrid_retrieve(
+                query=state["rewritten_query"],
+                query_embedding=state["query_embedding"],
+                user_id=state["user_id"],
+                user_role=state["user_role"],
+                thread_doc_ids=state.get("thread_doc_ids"),
+                thread_id=thread_id,
+            )
+            logger.info(
+                "[RETRIEVAL:MILVUS:SUCCESS] thread=%s chunks=%d",
+                thread_id, len(milvus_candidates),
+            )
+        except Exception as exc:
+            logger.error(
+                "[RETRIEVAL:MILVUS:ERROR] thread=%s error: %s (type: %s) — returning empty",
+                thread_id, exc, type(exc).__name__, exc_info=True
+            )
+            milvus_candidates = []
+    else:
+        logger.info("[RETRIEVAL:MILVUS:SKIP] thread=%s is_url_only → skipping Milvus search", thread_id)
 
     # URL chunks come first so the reranker sees them alongside Milvus chunks.
-    # chunk_ids are non-overlapping (Milvus uses UUIDs; URL uses "url-N").
     candidates = url_candidates + milvus_candidates
 
     logger.info(
-        "[RETRIEVAL] thread=%s query=%r url=%d milvus=%d total=%d",
-        state["thread_id"], state["query"],
+        "[RETRIEVAL:COMPLETE] thread=%s query=%r url=%d milvus=%d total=%d",
+        thread_id, state["query"][:80],
         len(url_candidates), len(milvus_candidates), len(candidates),
     )
     return {**state, "candidates": candidates}
