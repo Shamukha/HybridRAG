@@ -28,7 +28,8 @@
     "@radix-ui/react-separator": "^1.0.3",
     "@radix-ui/react-scroll-area": "^1.0.5",
     "@radix-ui/react-slot": "^1.0.2",
-    "date-fns": "^3.6.0"
+    "date-fns": "^3.6.0",
+    "@sentry/nextjs": "^8.0.0"
   },
   "devDependencies": {
     "typescript": "^5",

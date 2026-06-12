@@ -46,7 +46,7 @@ _404 = {404: {"description": _THREAD_NOT_FOUND}}
 _PROJECT_NOT_FOUND = "Project not found"
 _404_PROJECT = {404: {"description": _PROJECT_NOT_FOUND}}
 
-
+#create a new project for the authenticated user. The route accepts a payload containing the project's name and description, generates a unique ID for the project, and saves it to the database with timestamps for creation and last update. The newly created project is then returned in the response.
 @router.post("/projects", response_model=ProjectOut)
 async def create_project_route(payload: ProjectCreate, db: _DB, user: _VIEWER):
     now = datetime.now(timezone.utc)
@@ -55,6 +55,7 @@ async def create_project_route(payload: ProjectCreate, db: _DB, user: _VIEWER):
         user_id=user.id,
         name=payload.name,
         description=payload.description,
+        instructions=payload.instructions,
         created_at=now,
         updated_at=now,
     )
@@ -64,7 +65,7 @@ async def create_project_route(payload: ProjectCreate, db: _DB, user: _VIEWER):
     await db.commit()
     return project
 
-
+#list projects belonging to the authenticated user, ordered by the most recently updated. The route queries the database for projects associated with the user's ID and returns them in descending order of their updated_at timestamp, allowing users to see their most recent projects first.
 @router.get("/projects", response_model=list[ProjectOut])
 async def list_projects_route(db: _DB, user: _VIEWER):
     from sqlalchemy import select as sa_select
@@ -77,7 +78,7 @@ async def list_projects_route(db: _DB, user: _VIEWER):
     )
     return rows
 
-
+#read project by id, ensuring that the project belongs to the authenticated user. If the project is not found or does not belong to the user, a 404 error is raised. Otherwise, the project details are returned.
 @router.get("/projects/{project_id}", response_model=ProjectOut, responses=_404_PROJECT)
 async def get_project_route(project_id: str, db: _DB, user: _VIEWER):
     project = await db.get(Project, project_id)
@@ -85,7 +86,7 @@ async def get_project_route(project_id: str, db: _DB, user: _VIEWER):
         raise HTTPException(status_code=404, detail=_PROJECT_NOT_FOUND)
     return project
 
-
+#update project including instructions, which is a new field that can be used to provide additional context or guidelines for the project. The update route allows users to modify the project's name, description, and instructions, and it also updates the project's updated_at timestamp to reflect the changes.
 @router.patch("/projects/{project_id}", response_model=ProjectOut, responses=_404_PROJECT)
 async def update_project_route(project_id: str, payload: ProjectUpdate, db: _DB, user: _VIEWER):
     project = await db.get(Project, project_id)

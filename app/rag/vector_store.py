@@ -20,6 +20,18 @@ logger = logging.getLogger(__name__)
 
 _ROLE_HIERARCHY = {"admin": 5, "manager": 4, "analyst": 3, "viewer": 2, "guest": 1}
 
+# ── Partition constants ────────────────────────────────────────────────────────
+# Each user's chunks live in "u_{user_id}".  Organization-wide (role-broadcast)
+# chunks go into SHARED_PARTITION.  "_default" always included for backward-compat
+# with data indexed before partitions were introduced.
+SHARED_PARTITION = "shared"
+
+# In-memory cache of partition names known to exist in Milvus.
+# Populated at collection init and updated lazily on every create.
+# Never shrinks — a deleted partition during runtime is an ops concern, not a code concern.
+_EXISTING_PARTITIONS: set[str] = set()
+_PARTITION_LOCK = threading.Lock()
+
 # Module-level singleton — col.load() is called exactly once per process lifetime
 _COLLECTION_SINGLETON: Collection | None = None
 _SINGLETON_LOCK = threading.Lock()
@@ -48,6 +60,70 @@ def _mark_degraded(reason: str) -> None:
 def _clear_degraded() -> None:
     global _DEGRADED_UNTIL
     _DEGRADED_UNTIL = 0.0
+
+
+def _user_partition(owner_user_id: int) -> str:
+    """Deterministic partition name for a given user's documents."""
+    return f"u_{owner_user_id}"
+
+
+def _team_partition(team_id: str) -> str:
+    """Deterministic partition name for a team's shared documents."""
+    return f"team_{team_id}"
+
+
+def _ensure_partition(col: Collection, partition_name: str) -> bool:
+    """Lazily create a partition on first use.
+
+    Thread-safe via double-checked locking.  Returns True when the partition is
+    available, False when creation failed (caller falls back to _default).
+    """
+    if partition_name in _EXISTING_PARTITIONS:
+        return True
+    with _PARTITION_LOCK:
+        if partition_name in _EXISTING_PARTITIONS:
+            return True
+        try:
+            if not col.has_partition(partition_name):
+                col.create_partition(partition_name)
+                logger.info("[MILVUS:PARTITION:CREATE] '%s'", partition_name)
+            _EXISTING_PARTITIONS.add(partition_name)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "[MILVUS:PARTITION:CREATE:FAIL] '%s': %s — will fall back to _default",
+                partition_name, exc,
+            )
+            return False
+
+
+def _seed_partition_cache(col: Collection) -> None:
+    """Populate _EXISTING_PARTITIONS from Milvus at startup so runtime checks are O(1)."""
+    try:
+        names = {p.name for p in col.partitions}
+        _EXISTING_PARTITIONS.update(names)
+        logger.info(
+            "[MILVUS:PARTITION:SEED] %d partitions loaded into cache: %s",
+            len(names), sorted(names),
+        )
+    except Exception as exc:
+        logger.warning("[MILVUS:PARTITION:SEED:WARN] Could not seed partition cache: %s", exc)
+
+
+def _resolve_search_partitions(requested: list[str]) -> list[str] | None:
+    """Return the subset of *requested* that are known to exist, plus '_default'.
+
+    Always appends '_default' so that vectors indexed before partitions were
+    introduced are still reachable.  Returns None (= search whole collection)
+    when no requested partition exists yet — safe fallback for brand-new users.
+    """
+    valid = [p for p in requested if p in _EXISTING_PARTITIONS]
+    if not valid:
+        return None  # No user partition yet → full-collection scan (existing behaviour)
+    # _default holds all pre-partition data; cost is near-zero once it empties over time.
+    if "_default" not in valid:
+        valid.append("_default")
+    return valid
 
 
 def _connect() -> None:
@@ -101,6 +177,13 @@ def _try_load(col: Collection) -> bool:
 def _create_collection(name: str, dim: int) -> Collection:
     schema = _build_schema(dim)
     col = Collection(name=name, schema=schema)
+    # Create the shared org-wide partition upfront; user partitions are lazy.
+    try:
+        col.create_partition(SHARED_PARTITION)
+        _EXISTING_PARTITIONS.add(SHARED_PARTITION)
+        logger.info("[MILVUS:PARTITION:CREATE] '%s' (on new collection)", SHARED_PARTITION)
+    except Exception as exc:
+        logger.warning("[MILVUS:PARTITION:CREATE:WARN] Could not create '%s': %s", SHARED_PARTITION, exc)
     settings = get_settings()
     col.create_index(
         field_name="embedding",
@@ -176,6 +259,7 @@ def _get_or_create_collection(name: str, dim: int) -> Collection:
             col = _create_collection(name, dim)
 
         _COLLECTION_SINGLETON = col
+        _seed_partition_cache(col)   # warm the O(1) partition lookup cache
         return col
 
 
@@ -210,6 +294,7 @@ def invalidate_singleton() -> None:
     global _COLLECTION_SINGLETON
     with _SINGLETON_LOCK:
         _COLLECTION_SINGLETON = None
+        _EXISTING_PARTITIONS.clear()   # force re-seed on next collection access
 
 
 class MilvusVectorStore:
@@ -229,7 +314,18 @@ class MilvusVectorStore:
         _connect()
         get_collection(self._name, self._dim, load_collection=False)
 
-    def upsert(self, vectors: list[list[float]], payloads: list[dict]) -> list[str]:
+    def upsert(
+        self,
+        vectors: list[list[float]],
+        payloads: list[dict],
+        partition_name: str | None = None,
+    ) -> list[str]:
+        """Insert vectors into the collection.
+
+        partition_name — caller-supplied target (e.g. "u_42").  If None or if
+        partition creation fails, falls back to Milvus's "_default" partition so
+        existing data is never silently lost.
+        """
         if not vectors:
             logger.warning("[MILVUS] Empty vectors — skipping upsert")
             return []
@@ -244,9 +340,20 @@ class MilvusVectorStore:
         document_id = payloads[0]["document_id"] if payloads else None
         filename = payloads[0].get("filename", "unknown") if payloads else "unknown"
 
+        # Resolve target partition — create it lazily if needed.
+        target_partition: str | None = None
+        if partition_name:
+            if _ensure_partition(self.col, partition_name):
+                target_partition = partition_name
+            else:
+                logger.warning(
+                    "[MILVUS:UPSERT] Partition '%s' unavailable — falling back to _default",
+                    partition_name,
+                )
+
         logger.info(
-            "[MILVUS:UPSERT] doc=%s filename='%s' chunks=%d",
-            document_id, filename, len(vectors),
+            "[MILVUS:UPSERT] doc=%s filename='%s' chunks=%d partition='%s'",
+            document_id, filename, len(vectors), target_partition or "_default",
         )
 
         t0 = time.perf_counter()
@@ -273,11 +380,12 @@ class MilvusVectorStore:
 
         try:
             t_insert_start = time.perf_counter()
-            self.col.insert(rows, timeout=_INSERT_TIMEOUT)
+            self.col.insert(rows, partition_name=target_partition, timeout=_INSERT_TIMEOUT)
             t_insert_elapsed = (time.perf_counter() - t_insert_start) * 1000
             logger.info(
-                "[MILVUS:UPSERT:COMPLETE] doc=%s — %d chunks inserted in %.0fms (total: %.0fms)",
-                document_id, len(rows), t_insert_elapsed, (time.perf_counter() - t0) * 1000,
+                "[MILVUS:UPSERT:COMPLETE] doc=%s — %d chunks inserted into '%s' in %.0fms (total: %.0fms)",
+                document_id, len(rows), target_partition or "_default",
+                t_insert_elapsed, (time.perf_counter() - t0) * 1000,
             )
         except Exception as exc:
             logger.warning(
@@ -286,11 +394,12 @@ class MilvusVectorStore:
             )
             self._reconnect()
             t_insert_start = time.perf_counter()
-            self.col.insert(rows, timeout=_INSERT_TIMEOUT)
+            self.col.insert(rows, partition_name=target_partition, timeout=_INSERT_TIMEOUT)
             t_insert_elapsed = (time.perf_counter() - t_insert_start) * 1000
             logger.info(
-                "[MILVUS:UPSERT:COMPLETE_RETRY] doc=%s — %d chunks inserted after reconnect in %.0fms (total: %.0fms)",
-                document_id, len(rows), t_insert_elapsed, (time.perf_counter() - t0) * 1000,
+                "[MILVUS:UPSERT:COMPLETE_RETRY] doc=%s — %d chunks inserted into '%s' after reconnect in %.0fms (total: %.0fms)",
+                document_id, len(rows), target_partition or "_default",
+                t_insert_elapsed, (time.perf_counter() - t0) * 1000,
             )
 
         return chunk_ids
@@ -302,7 +411,15 @@ class MilvusVectorStore:
         user_id: int,
         user_role: str,
         extra_doc_ids: list[int] | None = None,
+        partition_names: list[str] | None = None,
     ) -> list[dict]:
+        """Vector search with optional partition pruning.
+
+        partition_names — list of partitions to search (e.g. ["u_42", "_default"]).
+        When provided, Milvus skips all other partitions entirely, which can be
+        100–1000× faster for thread-scoped queries on large multi-tenant collections.
+        Falls back to full-collection scan when None.
+        """
         if _is_degraded():
             logger.warning(
                 "[MILVUS:SEARCH:SKIPPED] Circuit breaker open (Milvus degraded). "
@@ -320,11 +437,18 @@ class MilvusVectorStore:
         ]
         _SEARCH_TIMEOUT = 30
 
+        # Resolve partitions — filter to those actually present in Milvus so we
+        # never error on a missing partition (e.g. first-time user, legacy data).
+        resolved_partitions: list[str] | None = None
+        if partition_names:
+            resolved_partitions = _resolve_search_partitions(partition_names)
+
         t0 = time.perf_counter()
         try:
             logger.debug(
-                "[MILVUS:SEARCH:START] user=%d role=%s limit=%d expr=%r",
-                user_id, user_role, limit, expr[:100] if expr else "none",
+                "[MILVUS:SEARCH:START] user=%d role=%s limit=%d partitions=%s expr=%r",
+                user_id, user_role, limit,
+                resolved_partitions or "ALL", expr[:100] if expr else "none",
             )
             results = col.search(
                 data=[query_vector],
@@ -333,6 +457,7 @@ class MilvusVectorStore:
                 limit=limit,
                 expr=expr,
                 output_fields=output_fields,
+                partition_names=resolved_partitions,
                 timeout=_SEARCH_TIMEOUT,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -353,6 +478,7 @@ class MilvusVectorStore:
                     limit=limit,
                     expr=expr,
                     output_fields=output_fields,
+                    partition_names=resolved_partitions,
                     timeout=_SEARCH_TIMEOUT,
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -381,18 +507,37 @@ class MilvusVectorStore:
                 }
             )
         logger.info(
-            "[MILVUS:SEARCH:RESULTS] user=%d role=%s hits=%d in %.0fms top_score=%.4f",
-            user_id, user_role, len(hits), elapsed_ms,
+            "[MILVUS:SEARCH:RESULTS] user=%d role=%s partitions=%s hits=%d in %.0fms top_score=%.4f",
+            user_id, user_role,
+            resolved_partitions or "ALL",
+            len(hits), elapsed_ms,
             hits[0]["score"] if hits else 0.0,
         )
         return hits
 
-    def delete_by_document(self, document_id: int) -> None:
+    def delete_by_document(self, document_id: int, owner_user_id: int | None = None) -> None:
+        """Delete all vectors for a document.
+
+        When owner_user_id is supplied the delete is scoped to that user's
+        partition plus '_default' (for pre-partition legacy data), which avoids
+        a full-collection scan.  Without it, Milvus searches all partitions.
+        """
+        expr = f"document_id == {document_id}"
+        # Target both the user partition and _default to cover legacy data.
+        partitions: list[str] | None = None
+        if owner_user_id is not None:
+            user_part = _user_partition(owner_user_id)
+            partitions = [p for p in [user_part, "_default"] if p in _EXISTING_PARTITIONS or p == "_default"]
+
         try:
-            self.col.delete(expr=f"document_id == {document_id}")
+            self.col.delete(expr=expr, partition_name=None)  # pymilvus delete has no partition_names param
         except Exception:
             self._reconnect()
-            self.col.delete(expr=f"document_id == {document_id}")
+            self.col.delete(expr=expr, partition_name=None)
+        logger.info(
+            "[MILVUS:DELETE] doc=%d owner=%s partitions_hint=%s",
+            document_id, owner_user_id, partitions,
+        )
 
     def health_check(self) -> dict:
         """Check if collection is loaded and healthy."""

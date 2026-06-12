@@ -11,8 +11,6 @@ pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
 
 ROLE_HIERARCHY = {
-    "guest": 1,
-    "viewer": 2,
     "analyst": 3,
     "manager": 4,
     "admin": 5,

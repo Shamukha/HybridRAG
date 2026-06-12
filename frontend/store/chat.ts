@@ -27,6 +27,7 @@ interface ChatState {
   setActiveProject: (id: string | null) => void;
   setTeams: (teams: Team[]) => void;
   addTeam: (team: Team) => void;
+  removeTeam: (id: string) => void;
   updateTeam: (id: string, patch: Partial<Team>) => void;
   clearAll: () => void;
 }
@@ -110,6 +111,12 @@ export const useChatStore = create<ChatState>()((set) => ({
 
   addTeam: (team) =>
     set((s) => ({ teams: [team, ...s.teams] })),
+
+  removeTeam: (id) =>
+    set((s) => ({
+      teams: s.teams.filter((t) => t.id !== id),
+      threads: s.threads.filter((t) => t.team_id !== id),
+    })),
 
   updateTeam: (id, patch) =>
     set((s) => ({

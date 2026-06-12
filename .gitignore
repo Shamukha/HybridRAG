@@ -1,20 +1,87 @@
-# Virtual env
-.venv/
-
-# Env variables
+# ── Secrets & environment files ─────────────────────────────────────────────
 .env
+.env.*
+!.env.example
+env.txt
+*.env
 
-# Python cache
+# ── Python ───────────────────────────────────────────────────────────────────
 __pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+ENV/
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+pip-log.txt
+pip-delete-this-directory.txt
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
 *.pyc
 
-# Node
+# ── ML model caches ──────────────────────────────────────────────────────────
+.cache/
+models/
+*.bin
+*.pt
+*.pth
+*.safetensors
+sentence_transformers/
+flagembedding/
+
+# ── Node / Next.js ───────────────────────────────────────────────────────────
 node_modules/
+.next/
+out/
+.npm
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
 
-# OS files
+# ── OS ───────────────────────────────────────────────────────────────────────
 .DS_Store
+Thumbs.db
+desktop.ini
 
-# Data / models (optional)
-*.csv
-*.pkl
-*.model
+# ── IDE ──────────────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ── Docker volumes / data ────────────────────────────────────────────────────
+volumes/
+data/
+
+# ── Alembic (keep versions, ignore cache) ───────────────────────────────────
+alembic/__pycache__/
+
+# ── Codex / agent workspaces ─────────────────────────────────────────────────
+.codex/
+.agents/
+
+# ── Application logs ─────────────────────────────────────────────────────────
+application.log
+
+# ── Deleted stubs (leftover =version files) ──────────────────────────────────
+=*
+
+# ── Uploads / temp files ─────────────────────────────────────────────────────
+uploads/
+tmp/
+temp/
+*.tmp
+
+# ── Logs ────────────────────────────────────────────────────────────────────
+*.log
+logs/

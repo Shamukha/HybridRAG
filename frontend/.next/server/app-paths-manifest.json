@@ -1,7 +1,0 @@
-{
-  "/login/page": "app/login/page.js",
-  "/manager/page": "app/manager/page.js",
-  "/chat/page": "app/chat/page.js",
-  "/admin/page": "app/admin/page.js",
-  "/auth/callback/page": "app/auth/callback/page.js"
-}

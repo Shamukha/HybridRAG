@@ -55,6 +55,7 @@ async def process_document_now(
     content_type: str,
     owner_id: int,
     allowed_roles: list[str],
+    team_id: str | None = None,
 ) -> None:
     """Run ingestion synchronously (no Celery). Used as a FastAPI background task."""
     from app.workers.tasks import _ingest_async
@@ -67,6 +68,7 @@ async def process_document_now(
             content_type=content_type,
             owner_id=owner_id,
             allowed_roles=allowed_roles,
+            team_id=team_id,
         )
     except Exception:
         pass  # _ingest_async already sets status=failed on the doc

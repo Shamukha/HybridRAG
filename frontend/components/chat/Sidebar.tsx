@@ -9,6 +9,7 @@ import {
   Settings,
   ChevronRight,
   ChevronDown,
+  ChevronLeft,
   Sparkles,
   LogOut,
   FolderOpen,
@@ -16,7 +17,6 @@ import {
   Info,
   Pencil,
   Users as UsersIcon,
-  Eye,
   FileText,
 } from "lucide-react";
 import { cn, groupThreadsByDate, truncate } from "@/lib/utils";
@@ -36,7 +36,6 @@ import {
   getTeam,
   type TeamDetail,
 } from "@/lib/api";
-import MyAccessModal from "@/components/teams/MyAccessModal";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -45,6 +44,7 @@ import type { Project, Team, Thread } from "@/types";
 interface SidebarProps {
   readonly onProfileOpen: () => void;
   readonly onProjectPanelOpen: (project: Project) => void;
+  readonly onCollapse: () => void;
 }
 
 // ── Single project row ────────────────────────────────────────────────────────
@@ -425,7 +425,7 @@ function TeamRow({
 
 // ── Main sidebar ──────────────────────────────────────────────────────────────
 
-export default function Sidebar({ onProfileOpen, onProjectPanelOpen }: SidebarProps) {
+export default function Sidebar({ onProfileOpen, onProjectPanelOpen, onCollapse }: SidebarProps) {
   const router = useRouter();
   const {
     threads, projects, teams,
@@ -439,7 +439,6 @@ export default function Sidebar({ onProfileOpen, onProjectPanelOpen }: SidebarPr
   const [creating, setCreating] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [teamsExpanded, setTeamsExpanded] = useState(true);
-  const [showAccess, setShowAccess] = useState(false);
 
   const isManagerOrAdmin = user?.role === "manager" || user?.role === "admin";
 
@@ -534,7 +533,14 @@ export default function Sidebar({ onProfileOpen, onProjectPanelOpen }: SidebarPr
         <div className="flex items-center justify-center w-8 h-8 rounded-xl bg-gradient-primary shadow-card">
           <Sparkles className="w-4 h-4 text-white" />
         </div>
-        <span className="font-bold text-text-primary text-sm">RAG Intelligence</span>
+        <span className="font-bold text-text-primary text-sm flex-1">RAG Intelligence</span>
+        <button
+          onClick={onCollapse}
+          title="Collapse sidebar"
+          className="p-1 rounded-lg hover:bg-gray-100 text-text-muted hover:text-text-primary transition-colors"
+        >
+          <ChevronLeft className="w-4 h-4" />
+        </button>
       </div>
 
       {/* Action buttons */}
@@ -680,14 +686,6 @@ export default function Sidebar({ onProfileOpen, onProjectPanelOpen }: SidebarPr
 
       {/* User area */}
       <div className="border-t border-gray-100 p-3">
-        <button
-          onClick={() => setShowAccess(true)}
-          className="w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs text-text-secondary hover:bg-gray-50 hover:text-primary-600 transition-all mb-1"
-        >
-          <Eye className="w-3.5 h-3.5" />
-          My Access
-          <ChevronRight className="w-3 h-3 ml-auto" />
-        </button>
         {user?.role === "admin" && (
           <button
             onClick={() => router.push("/admin")}
@@ -732,7 +730,6 @@ export default function Sidebar({ onProfileOpen, onProjectPanelOpen }: SidebarPr
         </button>
       </div>
 
-      {showAccess && <MyAccessModal onClose={() => setShowAccess(false)} />}
     </aside>
   );
 }

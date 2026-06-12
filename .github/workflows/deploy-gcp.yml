@@ -1,0 +1,65 @@
+name: Deploy to GCP Cloud Run
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:  # allows manual trigger from GitHub UI
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  REGION: us-central1
+  BACKEND_SERVICE: hybrag-backend
+  REGISTRY: gcr.io
+
+jobs:
+  deploy-backend:
+    name: Build & Deploy Backend to Cloud Run
+    runs-on: ubuntu-latest
+    # Only run after CI passes
+    needs: []
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for GCR
+        run: gcloud auth configure-docker
+
+      - name: Build and push Docker image
+        run: |
+          docker build \
+            -t $REGISTRY/$PROJECT_ID/$BACKEND_SERVICE:$GITHUB_SHA \
+            -t $REGISTRY/$PROJECT_ID/$BACKEND_SERVICE:latest \
+            "Adv RAG/Project"
+          docker push $REGISTRY/$PROJECT_ID/$BACKEND_SERVICE:$GITHUB_SHA
+          docker push $REGISTRY/$PROJECT_ID/$BACKEND_SERVICE:latest
+
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy $BACKEND_SERVICE \
+            --image $REGISTRY/$PROJECT_ID/$BACKEND_SERVICE:$GITHUB_SHA \
+            --region $REGION \
+            --platform managed \
+            --allow-unauthenticated \
+            --port 8000 \
+            --memory 4Gi \
+            --cpu 2 \
+            --min-instances 0 \
+            --max-instances 3 \
+            --set-env-vars "ENVIRONMENT=production" \
+            --set-secrets "JWT_SECRET_KEY=jwt-secret:latest,DATABASE_URL=database-url:latest"
+
+      - name: Get deployed URL
+        run: |
+          URL=$(gcloud run services describe $BACKEND_SERVICE \
+            --region $REGION --format 'value(status.url)')
+          echo "Deployed to: $URL"
+          echo "BACKEND_URL=$URL" >> $GITHUB_OUTPUT

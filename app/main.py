@@ -1,12 +1,40 @@
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
+
+from dotenv import load_dotenv
+
+# load_dotenv()  # exposes LANGCHAIN_* vars to os.environ so LangSmith auto-instruments
+
+# import sentry_sdk
+# from sentry_sdk.integrations.fastapi import FastApiIntegration
+# from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
+# from sentry_sdk.integrations.celery import CeleryIntegration
+# from sentry_sdk.integrations.redis import RedisIntegration
+# from sentry_sdk.integrations.logging import LoggingIntegration
+
+# _sentry_dsn = os.getenv("SENTRY_DSN")
+# if _sentry_dsn:
+#     sentry_sdk.init(
+#         dsn=_sentry_dsn,
+#         environment=os.getenv("ENVIRONMENT", "development"),
+#         traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.1")),
+#         integrations=[
+#             FastApiIntegration(),
+#             SqlalchemyIntegration(),
+#             CeleryIntegration(),
+#             RedisIntegration(),
+#             LoggingIntegration(level=logging.WARNING, event_level=logging.ERROR),
+#         ],
+#         send_default_pii=False,
+#     )
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -25,7 +53,7 @@ settings = get_settings()
 limiter = Limiter(key_func=get_remote_address)
 logger = logging.getLogger(__name__)
 
-
+#we use this prewarm models to start  ai models at startup, so the first user doesn't have to wait 5-10s for them to load. We also use it to pre-warm the Milvus collection, which can take ~30s on first access.
 async def _prewarm_models() -> None:
     """Load embedding + reranker models in the background so the first query isn't 5–10 s slow."""
     from app.rag.embeddings import _get_model
@@ -99,9 +127,10 @@ async def redis_rate_limit(request: Request, call_next):
         if current == 1:
             cache.expire(key, 65)
         if current > settings.rate_limit_per_minute:
-            raise HTTPException(status_code=429, detail="Rate limit exceeded")
-    except HTTPException:
-        raise
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded. Please slow down."},
+            )
     except Exception:
         pass
     return await call_next(request)

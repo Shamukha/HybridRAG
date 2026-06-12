@@ -97,6 +97,15 @@ async def create_team(payload: TeamCreate, db: _DB, user: _MANAGER):
     )
 
 
+# ── Manager: delete team ─────────────────────────────────────────────────────
+
+@router.delete("/{team_id}", status_code=204)
+async def delete_team(team_id: str, db: _DB, user: _MANAGER):
+    team = await _ensure_manager_of(db, team_id, user)
+    await db.delete(team)
+    await db.commit()
+
+
 # ── Both: list teams I belong to or manage ───────────────────────────────────
 
 @router.get("", response_model=list[TeamOut])
@@ -277,6 +286,7 @@ async def upload_team_document(
         content_type=doc.content_type,
         owner_id=user.id,
         allowed_roles=doc.allowed_roles,
+        team_id=team_id,
     )
 
     return TeamDocumentOut(

@@ -32,7 +32,14 @@ def hybrid_retrieve(
     candidate_k: int | None = None,
     thread_doc_ids: list[int] | None = None,
     thread_id: str = "",
+    partition_names: list[str] | None = None,
 ) -> list[dict]:
+    """Hybrid dense+sparse retrieval with optional partition pruning.
+
+    partition_names — when supplied, Milvus searches only those partitions
+    instead of the full collection.  Built by the caller from thread doc owners;
+    falls back to None (full scan) when owner info is unavailable.
+    """
     settings = get_settings()
     candidate_k = candidate_k or settings.retrieval_candidate_k
     doc_ids = thread_doc_ids or []
@@ -60,6 +67,7 @@ def hybrid_retrieve(
             user_id=user_id,
             user_role=user_role,
             extra_doc_ids=thread_doc_ids,
+            partition_names=partition_names,
         )
     except Exception as exc:
         logger.error(

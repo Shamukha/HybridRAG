@@ -264,15 +264,13 @@ export default function MessageBubble({ message, onSuggestionClick }: Props) {
           )}
         </div>
 
-        {/* Sources section — always rendered for completed assistant messages */}
-        {!isUser && !message.isStreaming && message.content && (
+        {/* Sources — shown as soon as citations arrive, even while streaming */}
+        {!isUser && uniqueCitations.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 mt-1 w-full">
             <span className="text-[10px] font-medium text-text-muted mr-0.5">Sources:</span>
-            {uniqueCitations.length > 0
-              ? uniqueCitations.map((c) => (
-                  <CitationChip key={`${c.document_id}-${c.chunk_id}`} c={c} />
-                ))
-              : <span className="text-[10px] text-text-muted italic">No document source</span>}
+            {uniqueCitations.map((c) => (
+              <CitationChip key={`${c.document_id}-${c.chunk_id}`} c={c} />
+            ))}
           </div>
         )}
 

@@ -4,12 +4,13 @@ import asyncio
 import re
 import time
 from datetime import datetime, timezone
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, TypedDict
 
+from langgraph.graph import END, START, StateGraph
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Document, Message, Thread, ThreadDocument
+from app.db.models import Document, Message, TeamDocument, Thread, ThreadDocument
 from app.repositories import message_repo, thread_repo
 from app.schemas.chat import Citation
 from app.services.data_analytics_service import is_data_file
@@ -265,6 +266,89 @@ def _should_use_analytics(intent: Intent, csv_docs: list, has_attachment: bool, 
     return all_are_data
 
 
+class _RoutingState(TypedDict, total=False):
+    question: str
+    user_id: int
+    user_role: str
+    thread_id: str
+    analytics_docs: list[dict]
+    has_url_cache: bool
+    is_url_only: bool
+    retrieval_doc_ids: list[int]
+    effective_memory: list[dict]
+    project_instructions: str
+    pending_doc_count: int
+    thread_docs_meta: list[dict]
+    has_attachment: bool
+    pre_embedding: Any
+    stream: Any        # AsyncIterator[str] — held as a plain Python object in state
+    chunks: list[dict]
+
+
+def _routing_condition(state: _RoutingState) -> str:
+    if state.get("analytics_docs"):
+        return "analytics"
+    if state.get("has_url_cache") and _COMPREHENSIVE_RE.search(state["question"]):
+        return "map_reduce"
+    return "rag"
+
+
+async def _analytics_node(state: _RoutingState) -> dict:
+    stream, chunks, _ = await run_analytics_pipeline(
+        query=state["question"],
+        thread_id=state["thread_id"],
+        csv_documents=state["analytics_docs"],
+        memory_messages=state.get("effective_memory", []),
+        project_instructions=state.get("project_instructions"),
+    )
+    return {"stream": stream, "chunks": chunks}
+
+
+async def _map_reduce_node(state: _RoutingState) -> dict:
+    stream, chunks = await _run_map_reduce(
+        state["thread_id"], state["question"], state.get("project_instructions")
+    )
+    return {"stream": stream, "chunks": chunks}
+
+
+async def _rag_node(state: _RoutingState) -> dict:
+    stream, chunks, _ = await run_rag_pipeline(
+        query=state["question"],
+        user_id=state["user_id"],
+        user_role=state["user_role"],
+        thread_id=state["thread_id"],
+        thread_doc_ids=state.get("retrieval_doc_ids"),
+        memory_messages=state.get("effective_memory", []),
+        project_instructions=state.get("project_instructions"),
+        pending_doc_count=state.get("pending_doc_count", 0),
+        thread_docs_meta=state.get("thread_docs_meta", []),
+        has_attachment=state.get("has_attachment", False),
+        has_url_cache=state.get("has_url_cache", False),
+        is_url_only=state.get("is_url_only", False),
+        pre_embedding=state.get("pre_embedding"),
+    )
+    return {"stream": stream, "chunks": chunks}
+
+
+def _build_routing_graph() -> Any:
+    g = StateGraph(_RoutingState)
+    g.add_node("analytics", _analytics_node)
+    g.add_node("map_reduce", _map_reduce_node)
+    g.add_node("rag", _rag_node)
+    g.add_conditional_edges(START, _routing_condition, {
+        "analytics": "analytics",
+        "map_reduce": "map_reduce",
+        "rag": "rag",
+    })
+    g.add_edge("analytics", END)
+    g.add_edge("map_reduce", END)
+    g.add_edge("rag", END)
+    return g.compile()
+
+
+_routing_graph = _build_routing_graph()
+
+
 async def _route_pipeline(  # noqa: PLR0913
     question: str,
     user_id: int,
@@ -281,37 +365,25 @@ async def _route_pipeline(  # noqa: PLR0913
     has_attachment: bool,
     pre_embedding: tuple[str, list[float]] | None,
 ) -> tuple[AsyncIterator[str], list[dict]]:
-    """Route the query to analytics, map-reduce, or standard RAG pipeline."""
-    if analytics_docs:
-        stream, chunks, _ = await run_analytics_pipeline(
-            query=question,
-            thread_id=thread_id,
-            csv_documents=analytics_docs,
-            memory_messages=effective_memory,
-            project_instructions=project_instructions,
-        )
-        return stream, chunks
-
-    if has_url_cache and _COMPREHENSIVE_RE.search(question):
-        stream, chunks = await _run_map_reduce(thread_id, question, project_instructions)
-        return stream, chunks
-
-    stream, chunks, _ = await run_rag_pipeline(
-        query=question,
-        user_id=user_id,
-        user_role=user_role,
-        thread_id=thread_id,
-        thread_doc_ids=retrieval_doc_ids,
-        memory_messages=effective_memory,
-        project_instructions=project_instructions,
-        pending_doc_count=pending_doc_count,
-        thread_docs_meta=thread_docs_meta,
-        has_attachment=has_attachment,
-        has_url_cache=has_url_cache,
-        is_url_only=is_url_only,
-        pre_embedding=pre_embedding,
-    )
-    return stream, chunks
+    """Route the query to analytics, map-reduce, or standard RAG via LangGraph StateGraph."""
+    result = await _routing_graph.ainvoke({
+        "question": question,
+        "user_id": user_id,
+        "user_role": user_role,
+        "thread_id": thread_id,
+        "analytics_docs": analytics_docs or [],
+        "has_url_cache": has_url_cache,
+        "is_url_only": is_url_only,
+        "retrieval_doc_ids": retrieval_doc_ids or [],
+        "effective_memory": effective_memory,
+        "project_instructions": project_instructions,
+        "pending_doc_count": pending_doc_count,
+        "thread_docs_meta": thread_docs_meta,
+        "has_attachment": has_attachment,
+        "pre_embedding": pre_embedding,
+        "chunks": [],
+    })
+    return result["stream"], result["chunks"]
 
 
 async def answer_question_stream(
@@ -370,15 +442,44 @@ async def answer_question_stream(
         )
     else:
         # For follow-up questions (no URL in the message), still use any URL
-        # content cached from earlier messages in this thread.
+        # content cached from earlier messages in this thread — UNLESS the user
+        # just uploaded a new file. When a new attachment is present, retrieval
+        # must focus exclusively on that file; mixing in old URL cache content
+        # produces wrong answers and misleading citations from a prior URL.
         from app.services.url_ingestion_service import has_url_cache as _check_cache
-        has_url_cache = _check_cache(thread_id)
+        has_url_cache = _check_cache(thread_id) and not has_attachment
 
-    # Lightweight file descriptors forwarded to the pipeline for semantic file selection.
+    # Build doc→team map so team-uploaded docs are routed to team_{team_id} partition.
+    # One query for all thread docs; negligible cost for typical thread sizes (1-20 docs).
+    from app.rag.vector_store import _team_partition, _user_partition
+    active_doc_ids = set(retrieval_doc_ids or thread_doc_ids)
+    if active_doc_ids:
+        _team_doc_rows = await session.execute(
+            select(TeamDocument).where(TeamDocument.document_id.in_(active_doc_ids))
+        )
+        _doc_team_map: dict[int, str] = {
+            row.document_id: row.team_id
+            for row in _team_doc_rows.scalars().all()
+        }
+    else:
+        _doc_team_map = {}
+
+    # Lightweight file descriptors forwarded to the pipeline for semantic file
+    # selection AND partition routing.
     thread_docs_meta = [
-        {"id": d.id, "filename": d.filename, "metadata_json": d.metadata_json}
+        {
+            "id": d.id,
+            "filename": d.filename,
+            "metadata_json": d.metadata_json,
+            "owner_user_id": d.owner_id,
+            "milvus_partition": (
+                _team_partition(_doc_team_map[d.id])
+                if d.id in _doc_team_map
+                else _user_partition(d.owner_id)
+            ),
+        }
         for d in thread_docs
-        if d.id in (retrieval_doc_ids or thread_doc_ids)
+        if d.id in active_doc_ids
     ]
 
     thread = await session.get(Thread, thread_id)

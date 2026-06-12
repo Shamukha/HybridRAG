@@ -4,10 +4,10 @@ import asyncio
 import base64
 import logging
 import re
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, TypedDict
 from urllib.parse import parse_qs, unquote, urlparse
 
-from langchain_core.runnables import RunnableLambda, RunnableSequence
+from langgraph.graph import END, StateGraph
 
 from app.rag.context_optimizer import optimize_context
 from app.rag.query_enhancer import enhance_query
@@ -211,6 +211,29 @@ async def _fetch_url_chunks(url: str) -> list[dict]:
         return []
 
 
+class RetrievalState(TypedDict, total=False):
+    query: str
+    retrieval_query: str
+    user_id: int
+    user_role: str
+    thread_id: str
+    thread_doc_ids: list[int]
+    memory_messages: list[dict]
+    thread_docs_meta: list[dict]
+    has_attachment: bool
+    has_url_cache: bool
+    is_url_only: bool
+    rewritten_query: str
+    query_embedding: list[float]
+    candidates: list[dict]
+    reranked: list[dict]
+    chunks: list[dict]
+    # Partition routing — {document_id: partition_name}, built from thread_docs_meta.
+    # Values are "u_{uid}" for personal docs or "team_{tid}" for team docs.
+    # Lets _retrieve_step tell Milvus exactly which partitions to search.
+    doc_partition_map: dict[int, str]
+
+
 async def run_rag_pipeline(
     query: str,
     user_id: int,
@@ -316,15 +339,17 @@ async def _run_retrieval_pipeline(
     pre_embedding: tuple[str, list[float]] | None = None,
 ) -> list[dict]:
     """Run query-enhance → file-select → retrieve → rerank → optimize. Returns final chunks."""
-    pipeline: RunnableSequence = (
-        RunnableLambda(_query_enhance_step)
-        | RunnableLambda(_file_select_step)
-        | RunnableLambda(_retrieve_step)
-        | RunnableLambda(_rerank_step)
-        | RunnableLambda(_optimize_step)
-    )
     retrieval_query = _build_retrieval_query(query, memory_messages)
-    state: dict = {
+
+    # Build doc→partition map from thread_docs_meta — values are "u_{uid}" for personal
+    # docs or "team_{tid}" for team docs, already resolved by rag_service.
+    doc_partition_map: dict[int, str] = {
+        m["id"]: m["milvus_partition"]
+        for m in (thread_docs_meta or [])
+        if "milvus_partition" in m
+    }
+
+    state: RetrievalState = {
         "query": query,
         "retrieval_query": retrieval_query,
         "user_id": user_id,
@@ -336,12 +361,16 @@ async def _run_retrieval_pipeline(
         "has_attachment": has_attachment,
         "has_url_cache": has_url_cache,
         "is_url_only": is_url_only,
+        "candidates": [],
+        "reranked": [],
+        "chunks": [],
+        "doc_partition_map": doc_partition_map,
     }
     # Inject pre-computed embedding so _query_enhance_step skips the LLM calls
     if pre_embedding is not None:
         state["rewritten_query"] = pre_embedding[0]
         state["query_embedding"] = pre_embedding[1]
-    result = await pipeline.ainvoke(state)
+    result = await _retrieval_graph.ainvoke(state)
     return result.get("chunks", [])
 
 
@@ -422,7 +451,7 @@ def _build_rag_response(
     return _caching_stream(), chunks, []
 
 
-# ── Pipeline step implementations ─────────────────────────────────────────────
+# ── Langgraph Pipeline (Nodes) step implementations ─────────────────────────────────────────────
 
 async def _query_enhance_step(state: dict) -> dict:
     # Skip if embedding was pre-computed in rag_service (overlapped with DB I/O)
@@ -502,6 +531,29 @@ def _retrieve_step(state: dict) -> dict:
     # content only, not from unrelated uploaded documents in the thread.
     milvus_candidates: list[dict] = []
     if not is_url_only:
+        # ── Partition pruning ─────────────────────────────────────────────────
+        # Use the precomputed doc→partition map (values: "u_{uid}" or "team_{tid}").
+        # Only enable partition-scoped search when every thread doc has a known
+        # partition; a partial map would silently miss docs with unknown partitions.
+        thread_doc_ids_for_partition: list[int] = state.get("thread_doc_ids") or []
+        doc_partition_map: dict[int, str] = state.get("doc_partition_map") or {}
+        partition_names: list[str] | None = None
+
+        if thread_doc_ids_for_partition and doc_partition_map:
+            missing = [d for d in thread_doc_ids_for_partition if d not in doc_partition_map]
+            if not missing:
+                # All docs have a known partition — search only those.
+                partition_names = list({doc_partition_map[d] for d in thread_doc_ids_for_partition})
+                logger.info(
+                    "[RETRIEVAL:PARTITION] thread=%s → partitions=%s",
+                    thread_id, partition_names,
+                )
+            else:
+                logger.debug(
+                    "[RETRIEVAL:PARTITION:FALLBACK] thread=%s missing partition for doc_ids=%s → full scan",
+                    thread_id, missing,
+                )
+
         try:
             logger.debug("[RETRIEVAL:MILVUS:CALL] thread=%s calling hybrid_retrieve", thread_id)
             milvus_candidates = hybrid_retrieve(
@@ -511,6 +563,7 @@ def _retrieve_step(state: dict) -> dict:
                 user_role=state["user_role"],
                 thread_doc_ids=state.get("thread_doc_ids"),
                 thread_id=thread_id,
+                partition_names=partition_names,
             )
             logger.info(
                 "[RETRIEVAL:MILVUS:SUCCESS] thread=%s chunks=%d",
@@ -538,17 +591,40 @@ def _retrieve_step(state: dict) -> dict:
 
 def _rerank_step(state: dict) -> dict:
     from app.core.config import get_settings
+    top_k = get_settings().retrieval_top_k
     reranked = rerank(
         query=state["rewritten_query"],
         candidates=state["candidates"],
-        top_k=get_settings().retrieval_top_k,
+        top_k=top_k,
     )
+
+    # Multi-file diversity guarantee: when the reranker's top-k is dominated
+    # by one file (common with vague "what do these files explain?" queries
+    # where all scores collapse to ~0), inject the best chunk from each
+    # unrepresented unique filename so every uploaded file gets a voice.
+    all_candidates: list[dict] = state.get("candidates") or []
+    if all_candidates:
+        represented = {c.get("filename", "") for c in reranked}
+        all_filenames = {c.get("filename", "") for c in all_candidates if c.get("filename")}
+        missing_files = all_filenames - represented
+        for fname in missing_files:
+            file_chunks = [c for c in all_candidates if c.get("filename") == fname]
+            if file_chunks:
+                best = max(file_chunks, key=lambda x: x.get("fused_score", 0.0))
+                reranked.append({**best, "rerank_score": best.get("fused_score", 0.0)})
+        if missing_files:
+            reranked.sort(key=lambda x: x.get("rerank_score", 0.0), reverse=True)
+            logger.info(
+                "[RERANK:DIVERSITY] thread=%s injected chunks for missing files: %s",
+                state["thread_id"], sorted(missing_files),
+            )
+
     logger.info(
         "[RERANK] thread=%s top_%d chunks: %s",
         state["thread_id"],
         len(reranked),
         [{"file": c.get("filename", "?"), "score": round(c.get("rerank_score", 0.0), 4)}
-         for c in reranked[:5]],
+         for c in reranked[:8]],
     )
     return {**state, "reranked": reranked}
 
@@ -557,6 +633,25 @@ def _optimize_step(state: dict) -> dict:
     optimized = optimize_context(state["query"], state["reranked"])
     logger.info("[CONTEXT] thread=%s final_chunks=%d", state["thread_id"], len(optimized))
     return {**state, "chunks": optimized}
+
+
+def _build_retrieval_graph() -> Any:
+    g = StateGraph(RetrievalState)
+    g.add_node("query_enhance", _query_enhance_step)
+    g.add_node("file_select", _file_select_step)
+    g.add_node("retrieve", _retrieve_step)
+    g.add_node("rerank", _rerank_step)
+    g.add_node("optimize", _optimize_step)
+    g.set_entry_point("query_enhance")
+    g.add_edge("query_enhance", "file_select")
+    g.add_edge("file_select", "retrieve")
+    g.add_edge("retrieve", "rerank")
+    g.add_edge("rerank", "optimize")
+    g.add_edge("optimize", END)
+    return g.compile()
+
+
+_retrieval_graph = _build_retrieval_graph()
 
 
 # ── Analytics pipeline (CSV / Excel) ──────────────────────────────────────────

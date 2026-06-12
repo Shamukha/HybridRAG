@@ -24,6 +24,7 @@ def ingest_document(
     content_type: str,
     owner_id: int,
     allowed_roles: list[str],
+    team_id: str | None = None,
 ) -> dict:
     try:
         return asyncio.run(
@@ -34,6 +35,7 @@ def ingest_document(
                 content_type=content_type,
                 owner_id=owner_id,
                 allowed_roles=allowed_roles,
+                team_id=team_id,
             )
         )
     except Exception as exc:
@@ -111,6 +113,7 @@ async def _ingest_async(
     content_type: str,
     owner_id: int,
     allowed_roles: list[str],
+    team_id: str | None = None,
 ) -> dict:
     from app.db.models import Document, DocumentChunk
     from app.db.session import SessionLocal
@@ -205,9 +208,16 @@ async def _ingest_async(
             store = MilvusVectorStore()
             milvus_ids = None
             keywords = []
-            
+
+            # Route every chunk from this document into the owner's dedicated
+            # partition ("u_{owner_id}").  The partition is created on-demand by
+            # upsert() if it doesn't exist yet, so no pre-registration is needed
+            # when a new user uploads their first document.
+            from app.rag.vector_store import _team_partition, _user_partition
+            doc_partition = _team_partition(team_id) if team_id else _user_partition(owner_id)
+
             try:
-                milvus_upsert_task = asyncio.to_thread(store.upsert, vectors, payloads)
+                milvus_upsert_task = asyncio.to_thread(store.upsert, vectors, payloads, doc_partition)
                 keywords_task = _extract_keywords(chunks)
                 milvus_ids, keywords = await asyncio.wait_for(
                     asyncio.gather(milvus_upsert_task, keywords_task),

@@ -1,3 +1,12 @@
+# #This code runs AFTER retrieval/reranking.
+
+# It does NOT:
+
+# generate embeddings
+# perform vector search
+# perform indexing
+
+# Instead, it optimizes already retrieved chunks before prompt generation.
 from __future__ import annotations
 
 import tiktoken
@@ -35,16 +44,23 @@ def _deduplicate(chunks: list[dict], sim_threshold: float = 0.85) -> list[dict]:
 
 
 def _mmr_select(chunks: list[dict], lambda_: float = 0.7) -> list[dict]:
-    """Re-order chunks via Maximal Marginal Relevance: balance relevance and diversity."""
+    """Re-order chunks via Maximal Marginal Relevance: balance relevance and diversity.
+
+    When scores are tied (e.g. all 0.0 from a vague multi-file query), break
+    ties by preferring chunks from files not yet represented — this ensures
+    every uploaded file contributes to the final answer.
+    """
     if len(chunks) <= 2:
         return chunks
 
     pool = [{"chunk": c, "words": set(c["content"].lower().split())} for c in chunks]
     selected: list[dict] = []
+    selected_files: set[str] = set()
 
     while pool:
         if not selected:
             selected.append(pool.pop(0))
+            selected_files.add(pool[0]["chunk"].get("filename", "") if pool else "")
             continue
 
         best_score = -float("inf")
@@ -53,10 +69,17 @@ def _mmr_select(chunks: list[dict], lambda_: float = 0.7) -> list[dict]:
             relevance = item["chunk"].get("rerank_score", item["chunk"].get("fused_score", 0.0))
             max_sim = max(_jaccard(item["words"], s["words"]) for s in selected)
             score = lambda_ * relevance - (1 - lambda_) * max_sim
+            # Boost chunks from files not yet in selected so every file gets a voice
+            fname = item["chunk"].get("filename", "")
+            if fname and fname not in selected_files:
+                score += 0.05
             if score > best_score:
                 best_score = score
                 best_idx = i
-        selected.append(pool.pop(best_idx))
+
+        chosen = pool.pop(best_idx)
+        selected.append(chosen)
+        selected_files.add(chosen["chunk"].get("filename", ""))
 
     return [s["chunk"] for s in selected]
 

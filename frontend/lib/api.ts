@@ -345,6 +345,10 @@ export async function createTeam(name: string, description?: string): Promise<Te
   });
 }
 
+export async function deleteTeam(teamId: string): Promise<void> {
+  await request<void>(`/teams/${teamId}`, { method: "DELETE" });
+}
+
 export async function getTeam(teamId: string): Promise<TeamDetail> {
   return request<TeamDetail>(`/teams/${teamId}`);
 }

@@ -11,12 +11,26 @@ from app.services.llm_service import call_llm
 
 logger = logging.getLogger(__name__)
 
-_REFRESH_EVERY = 4  # re-summarize after this many new thread messages
+_REFRESH_EVERY = 4  # re-summarize after this many new messages across project threads
 
 
 async def maybe_refresh_project_summary(session: AsyncSession, project: Project) -> None:
-    """Trigger re-summarization when a new message is added to any thread in this project."""
+    """Refresh the project summary after every _REFRESH_EVERY messages, or when none exists yet."""
     if project.summary is None:
+        await refresh_project_summary(session, project)
+        return
+
+    # Count total messages across all threads in this project
+    from sqlalchemy import func
+    from app.db.models import Thread as ThreadModel
+    result = await session.execute(
+        select(func.count(Message.id))
+        .join(ThreadModel, ThreadModel.id == Message.thread_id)
+        .where(ThreadModel.project_id == project.id)
+    )
+    total_messages = result.scalar_one_or_none() or 0
+
+    if total_messages % _REFRESH_EVERY == 0:
         await refresh_project_summary(session, project)
 
 

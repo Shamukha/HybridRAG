@@ -22,6 +22,7 @@ import {
   addTeamMember,
   addTeamRestriction,
   createTeam,
+  deleteTeam,
   getTeam,
   getTeamRestrictions,
   listTeams,
@@ -39,7 +40,7 @@ interface Props {
 }
 
 export default function ManagerPanel({ onClose }: Props) {
-  const { setTeams: setSidebarTeams, addTeam: addSidebarTeam } = useChatStore();
+  const { setTeams: setSidebarTeams, addTeam: addSidebarTeam, removeTeam: removeSidebarTeam } = useChatStore();
   const [teams, setTeams] = useState<Team[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<TeamDetail | null>(null);
@@ -75,9 +76,21 @@ export default function ManagerPanel({ onClose }: Props) {
   }, [selectedId]);
 
   const handleCreated = (t: Team) => {
-    addSidebarTeam(t);  // optimistic: sidebar shows new team immediately
-    refreshList();      // then re-sync full list from server
+    addSidebarTeam(t);
+    refreshList();
     setSelectedId(t.id);
+  };
+
+  const handleDelete = async (t: Team) => {
+    if (!confirm(`Delete team "${t.name}"? This will remove all members, documents and threads.`)) return;
+    try {
+      await deleteTeam(t.id);
+      removeSidebarTeam(t.id);
+      setTeams((prev) => prev.filter((x) => x.id !== t.id));
+      if (selectedId === t.id) setSelectedId(null);
+    } catch (e) {
+      alert(`Failed to delete team: ${(e as Error).message}`);
+    }
   };
 
   return (
@@ -130,10 +143,10 @@ export default function ManagerPanel({ onClose }: Props) {
                 ) : (
                   <ul className="space-y-1">
                     {teams.map((t) => (
-                      <li key={t.id}>
+                      <li key={t.id} className="group flex items-center gap-1">
                         <button
                           onClick={() => setSelectedId(t.id)}
-                          className={`w-full text-left px-3 py-2.5 rounded-xl text-sm transition-colors ${
+                          className={`flex-1 text-left px-3 py-2.5 rounded-xl text-sm transition-colors ${
                             selectedId === t.id
                               ? "bg-primary-50 text-primary-700 font-medium border border-primary-100"
                               : "hover:bg-gray-50 text-text-secondary"
@@ -143,6 +156,13 @@ export default function ManagerPanel({ onClose }: Props) {
                           <div className="text-[10px] text-text-muted mt-0.5">
                             {t.member_count} members · {t.document_count} docs
                           </div>
+                        </button>
+                        <button
+                          onClick={() => handleDelete(t)}
+                          title="Delete team"
+                          className="opacity-0 group-hover:opacity-100 p-1.5 rounded-lg hover:bg-red-50 hover:text-red-500 text-text-muted transition-all shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </li>
                     ))}
